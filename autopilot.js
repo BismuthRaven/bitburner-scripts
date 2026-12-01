@@ -84,7 +84,7 @@ export async function main(ns) {
 
         // Low Priority:
         8.3,  // Hard.   Just gives stock "Limit orders" which we don't use in our scripts,
-        3.3,  // Hard.   Corporations. I have no corp scripts, maybe one day I will. The history here is: in 2021, corps were too exploity and broke the game (inf. money). Also the APIs were buggy and new, so I skipped it. Autopilot will win normally while ignoring corps.
+        3.3,  // Hard.   Corporations. We now have corp.js (ported from SphyxOS) which autopilot launches via the 'ap-corp' module. The history here is: in 2021, corps were too exploity and broke the game (inf. money). Also the APIs were buggy and new, so I skipped it. Autopilot can still win normally while ignoring corps (--disable-corp).
         12.9999 // Easy. Keep playing forever. Only stanek scales very well here, there is much work to be done to be able to climb these faster.
     ];
     const augTRP = "The Red Pill";
@@ -96,6 +96,7 @@ export async function main(ns) {
     let wdHack = (/**@returns{null|number}*/() => null)(); // If the WD server is available (i.e. TRP is installed), caches the required hack level
     let ranCasino = false; // Flag to indicate whether we've stolen 10b from the casino yet
     let lastDarknetCheck = 0; // Last darknet check time
+    let lastCorpCheck = 0, lastCorpLaunch = 0, corpUnavailable = false; // Corp check/launch timestamps and permanent-unavailable latch
     let reservedPurchase = 0; // The amount of player money that has been reserved to purchase augmentations
     let alreadyJoinedDaedalus = false, autoJoinDaedalusUnavailable = false, reservingMoneyForDaedalus = false, disableStockmasterForDaedalus = false; // Flags to indicate that we should be keeping 100b cash on hand to earn an invite to Daedalus
     let prioritizeHackForDaedalus = false, prioritizeHackForWd = false;
@@ -267,6 +268,7 @@ export async function main(ns) {
         // Sample income first so the casino check below can reuse the (cached) ns.getMoneySources result
         if ((4 in unlockedSFs) && !options['disable-forecast']) await sampleIncome(ns); // Ring buffer behind the install-timing forecast
         if (isModuleEnabled(ns, 'ap-casino')) await maybeDoCasino(ns, player);
+        if (isModuleEnabled(ns, 'ap-corp')) await maybeDoCorp(ns, player);
         if (isModuleEnabled(ns, 'darknet')) await maybeRunDarknet(ns);
         if (isModuleEnabled(ns, 'ap-buy-augs') || isModuleEnabled(ns, 'ap-install-augs')) await maybeInstallAugmentations(ns, player, stocksValue);
         publishStatus(ns); // Update the snapshot autopilot-gui.js reads (after the status text has been set)
@@ -840,6 +842,50 @@ export async function main(ns) {
             // Otherwise, something went wrong
             log(ns, `ERROR: Something went wrong. casino.js was run, but we haven't been killed. It must have run into a problem...`)
         }
+    }
+
+    /** Launches corp.js (offloaded to a non-home server) once a corporation is available, and keeps it running.
+     * Gated on BN3 / SF3.3, CorporationSoftcap, funds to self-fund, --disable-corp, and the 'ap-corp' GUI module.
+     * @param {NS} ns
+     * @param {Player} player */
+    async function maybeDoCorp(ns, player) {
+        if (options['disable-corp'] || corpUnavailable) return;
+        const hasFullCorpUnlock = resetInfo.currentNode === 3 || (unlockedSFs[3] ?? 0) >= 3;
+        if (!(3 in unlockedSFs)) return; // Need at least SF3.1 (or BN3) for any Corporation Netscript access
+        if (lastCorpCheck > Date.now() - options['interval-check-scripts']) return;
+        lastCorpCheck = Date.now();
+        if (Date.now() - lastCorpLaunch < 60000) return; // Never relaunch more than once per minute if corp.js exited/crashed
+
+        // Check corporation state & running managers in one RAM-dodged query (hasCorporation & canCreateCorporation cost 0 GB)
+        const selfFund = resetInfo.currentNode !== 3;
+        const status = await getNsDataThroughFile(ns, `(() => {
+            const procs = scanAllServers(ns).flatMap(h => ns.ps(h).filter(p => p.filename.endsWith('corp.js') || p.filename.endsWith('corpFull.js')).map(p => p.filename));
+            const hasCorp = ns.corporation.hasCorporation();
+            const canCreate = hasCorp ? 'CorporationExists' : ns.corporation.canCreateCorporation(ns.args[0]);
+            const missingCost = hasCorp ? (ns.corporation.hasUnlock('Warehouse API') ? 0 : 50e9) + (ns.corporation.hasUnlock('Office API') ? 0 : 50e9) : 0;
+            const corpFunds = hasCorp && missingCost > 0 ? ns.corporation.getCorporation().funds : 0;
+            return { procs, hasCorp, canCreate, missingCost, corpFunds };
+        })()`, '/Temp/autopilot-corp-status.txt', [selfFund]);
+
+        if (status.procs.length > 0) return; // A corporation manager is already running
+        if (!status.hasCorp) {
+            if (!hasFullCorpUnlock) {
+                corpUnavailable = true;
+                return log_once(ns, `INFO: Skipping corp.js — auto-starting a corporation outside BN3 requires SF3.3 (for free Warehouse & Office APIs).`);
+            }
+            if (status.canCreate !== 'Success' && status.canCreate !== true) {
+                corpUnavailable = true;
+                return log_once(ns, `INFO: Skipping corp.js in this BitNode (canCreateCorporation: ${status.canCreate}).`);
+            }
+            if (selfFund && player.money < 150e9)
+                return log_once(ns, `INFO: Waiting until we have ${formatMoney(150e9)} to self-fund a corporation before launching corp.js.`);
+        } else if (status.missingCost > 0 && status.corpFunds < status.missingCost) {
+            return log_once(ns, `INFO: Existing corporation lacks Warehouse/Office API unlocks (need ${formatMoney(status.missingCost)} corp funds, have ${formatMoney(status.corpFunds)}); waiting.`);
+        }
+
+        const corpArgs = options['no-tail-windows'] ? ['--no-tail'] : [];
+        lastCorpLaunch = Date.now();
+        await launchOffloadHelper(ns, 'corps/corp.js', corpArgs);
     }
 
     /** Runs darknet-daemon.js after the casino step, only when needed: the coordinator is gone, or darkweb (the darknet's
