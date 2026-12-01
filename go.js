@@ -19,8 +19,8 @@ const argsSchema = [
     ['cheats', true], // (Now true by default - but still an option for backwards compatibility) This is only possible if you have BN14.2
     ['disable-cheats', false], // Set to true if you want to *not* use cheats for some reason.
     ['cheat-chance-threshold', 0.75], // Don't cheat if our success chance is less than this
-    ['think-time', 250], // MCTS think time per move in ms (higher = stronger, still well under opponent turn delay)
-    ['max-sims', 12000], // Maximum MCTS simulations per move
+    ['think-time', 200], // MCTS think time per move in ms (higher = stronger, still well under opponent turn delay)
+    ['max-sims', 5000], // Maximum MCTS simulations per move
     ['legacy', false], // Fall back to the original heuristic pattern player instead of MCTS+RAVE
     ['logtime', false], // Logs time time it takes for each player to take their move
     ['runOnce', false], // Will only play one game if enabled
