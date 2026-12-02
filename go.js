@@ -11,16 +11,20 @@
  */
 
 import {
-    getConfiguration, instanceCount, log, getErrorInfo, getActiveSourceFiles, getNsDataThroughFile, formatTime
+    getConfiguration, instanceCount, log, getErrorInfo, getActiveSourceFiles, getNsDataThroughFile, formatTime, getFilePath
 } from './helpers.js'
-import { GoBoard, BLACK, MCTSSession, selectBestMove, findSnakeEyesTarget } from './go-engine.js'
+import { GoBoard, BLACK, WHITE, findSnakeEyesTarget } from './go-engine.js'
+import { GoWorkerPool, getDefaultThreadCount } from './go-worker-pool.js'
 
 const argsSchema = [
     ['cheats', true], // (Now true by default - but still an option for backwards compatibility) This is only possible if you have BN14.2
     ['disable-cheats', false], // Set to true if you want to *not* use cheats for some reason.
     ['cheat-chance-threshold', 0.75], // Don't cheat if our success chance is less than this
-    ['think-time', 250], // MCTS think time per move in ms (higher = stronger, still well under opponent turn delay)
-    ['max-sims', 12000], // Maximum MCTS simulations per move
+    ['think-time', 200], // MCTS think time per move in ms (higher = stronger, still well under opponent turn delay)
+    ['max-sims', 12000], // Maximum MCTS simulations per worker per move
+    ['threads', 0], // Parallel Web Worker count (0 = auto navigator.hardwareConcurrency, 1 = single-threaded)
+    ['worker-mode', 'lanes'], // 'lanes' (partitioned root + disjoint response lanes + delta sync) or 'root' (root parallel)
+    ['white', false], // Play as White ('O') on a "No AI" board (for head-to-head dojo / human play)
     ['legacy', false], // Fall back to the original heuristic pattern player instead of MCTS+RAVE
     ['logtime', false], // Logs time time it takes for each player to take their move
     ['runOnce', false], // Will only play one game if enabled
@@ -39,11 +43,17 @@ export async function main(ns) {
     let cheats = false;
     let cheatChanceThreshold = 0.75;
     let thinkTimeMs = 250;
-    let maxSims = 2500;
+    let maxSims = 12000;
+    let workerThreads = 0;
+    let workerMode = 'lanes';
+    let playAsWhite = false;
+    let myColor = BLACK;
+    let myLabel = 'Black';
     let useLegacy = false;
     let logtime = false;
     let runOnce = true;
     let silent = false;
+    let workerPool = null;
     let currentValidMovesTurn = 0; //The turn count that the currentValidMoves is valid for
     let turn = 0;
     let START = performance.now();
@@ -105,6 +115,11 @@ export async function main(ns) {
         runOnce = runOptions.runOnce;
         thinkTimeMs = Math.max(10, Number(runOptions['think-time']) || 250);
         maxSims = Math.max(50, Number(runOptions['max-sims']) || 12000);
+        workerThreads = Number(runOptions.threads) > 0 ? Math.floor(Number(runOptions.threads)) : getDefaultThreadCount();
+        workerMode = runOptions['worker-mode'] === 'root' ? 'root' : 'lanes';
+        playAsWhite = Boolean(runOptions.white);
+        myColor = playAsWhite ? WHITE : BLACK;
+        myLabel = playAsWhite ? 'White' : 'Black';
         useLegacy = Boolean(runOptions.legacy);
 
         const sourceFiles = await getActiveSourceFiles(ns, true);
@@ -113,6 +128,16 @@ export async function main(ns) {
         cheatChanceThreshold = runOptions['cheat-chance-threshold'];
 
         ns.disableLog("go.makeMove")
+
+        if (!useLegacy) {
+            const engineSource = ns.read(getFilePath('go-engine.js'));
+            workerPool = new GoWorkerPool({
+                threads: workerThreads,
+                engineSource,
+                mode: workerMode,
+            });
+            ns.atExit(() => workerPool?.terminate(), 'go-worker-pool');
+        }
 
         let ranToCompletion = false;
         while (!ranToCompletion) {
@@ -136,17 +161,17 @@ export async function main(ns) {
     }
     /** @param {NS} ns @returns {Promise<number>} */
     async function go_cheat_getCheatSuccessChance(ns) {
-        return await getNsDataThroughFile(ns, `ns.go.cheat.getCheatSuccessChance()`);
+        return await getNsDataThroughFile(ns, `ns.go.cheat.getCheatSuccessChance(undefined, ns.args[0])`, null, [playAsWhite]);
     }
     /** @param {NS} ns @param {number} x1 @param {number} y1 @param {number} x2 @param {number} y2
      * @returns {Promise<{type: "move" | "pass" | "gameOver";x: number;y: number;}>} */
     async function go_cheat_playTwoMoves(ns, x1, y1, x2, y2) {
-        return await getNsDataThroughFile(ns, `await ns.go.cheat.playTwoMoves(...ns.args)`, null, [x1, y1, x2, y2]);
+        return await getNsDataThroughFile(ns, `await ns.go.cheat.playTwoMoves(...ns.args)`, null, [x1, y1, x2, y2, playAsWhite]);
     }
     /** @param {NS} ns @param {number} x @param {number} y
      * @returns {Promise<{type: "move" | "pass" | "gameOver";x: number;y: number;}>} */
     async function go_makeMove(ns, x, y) {
-        return await ns.go.makeMove(x, y);
+        return playAsWhite ? await ns.go.makeMove(x, y, true) : await ns.go.makeMove(x, y);
         // Note to self - I decided against ram-dodging this request because the "await" actually blocks for a long time.
         // This program spends 99% of its time waiting for makeMove to complete (which is time-throttled by the game)
         // As such, this script permantly eats 4GB of the "temporary memory reserve" left by Daemon, which
@@ -161,10 +186,11 @@ export async function main(ns) {
         let inProgress = false
         turn = 0
         START = performance.now()
+        const myChar = playAsWhite ? "O" : "X";
         //If we have already moved, jump the turn to 3 to get out of Opening Moves
         for (let x = 0; x < startBoard[0].length; x++) {
             for (let y = 0; y < startBoard[0].length; y++) {
-                if (startBoard[x][y] === "X") {
+                if (startBoard[x][y] === myChar) {
                     inProgress = true
                     turn = 3
                     break
@@ -172,18 +198,34 @@ export async function main(ns) {
             }
             if (inProgress) break
         }
-        let lastOpponentResult = await ns.go.opponentNextTurn(false)
-        checkNewGame(ns, lastOpponentResult)
+        let lastOpponentResult = playAsWhite ? null : await ns.go.opponentNextTurn(false);
+        if (lastOpponentResult) checkNewGame(ns, lastOpponentResult);
         let playStyle = getStyle(ns);
-        const mctsSession = new MCTSSession();
-        ns.printf("Playing as Black (X) vs %s (White / O) [%dx%d]", ns.go.getOpponent(), startBoard.length, startBoard.length);
+        ns.printf("Playing as %s (%s) vs %s [%dx%d, threads=%d]", myLabel, myChar, ns.go.getOpponent(), startBoard.length, startBoard.length, useLegacy ? 1 : workerThreads);
         while (true) {
+            const currentPlayer = ns.go.getCurrentPlayer();
+            if (currentPlayer === "None") {
+                if (checkNewGame(ns, { type: "gameOver", x: null, y: null })) {
+                    playStyle = getStyle(ns);
+                    if (workerPool) await workerPool.reset();
+                }
+                continue;
+            }
+            if (currentPlayer !== myLabel) {
+                lastOpponentResult = playAsWhite ? await ns.go.opponentNextTurn(false, true) : await ns.go.opponentNextTurn(false);
+                if (checkNewGame(ns, lastOpponentResult)) {
+                    playStyle = getStyle(ns);
+                    if (workerPool) await workerPool.reset();
+                }
+                continue;
+            }
+
             turn++
             board = await go_getBoardState(ns);
             const moveHistory = ns.go.getMoveHistory();
             const gameState = ns.go.getGameState();
             const localBoard = GoBoard.fromStrings(board, moveHistory);
-            const analysis = localBoard.analyze(BLACK);
+            const analysis = localBoard.analyze(myColor);
             contested = analysis.controlled;
             validMove = analysis.validMoves;
             validLibMoves = analysis.liberties;
@@ -194,33 +236,32 @@ export async function main(ns) {
             if (!useLegacy) {
                 // High-value SnakeEyes cheat check (2-liberty enemy chain >= 5 stones)
                 if (cheats) {
-                    const target = findSnakeEyesTarget(board, 5);
+                    const target = findSnakeEyesTarget(board, 5, myColor, contested);
                     if (target) {
                         results = await moveSnakeEyes(ns, {
                             coords: [target.x1, target.y1, target.x2, target.y2],
                             msg: `SnakeEyes Cheat (kills ${target.killed})`
                         });
-                        if (results) mctsSession.reset(); // Board mutated by 2-move cheat
+                        if (results && workerPool) await workerPool.reset(); // Board mutated by 2-move cheat
                     }
                 }
                 if (!results) {
                     const oppPassed = lastOpponentResult?.type === "pass" || (turn > 1 && gameState.previousMove === null);
-                    const choice = selectBestMove(board, {
+                    const choice = await workerPool.selectBestMove(board, {
                         moveHistory,
                         komi: gameState.komi ?? 5.5,
                         previousMove: gameState.previousMove,
                         opponentPassed: oppPassed,
                         timeBudgetMs: thinkTimeMs,
                         maxIterations: maxSims,
-                        color: BLACK,
+                        color: myColor,
                         analysis,
-                        session: mctsSession,
                     });
                     if (choice.type === "move") {
                         results = await movePiece(ns, { coords: [choice.x, choice.y], msg: choice.msg });
                     } else {
-                        ns.printf("[Black] %s", choice.msg);
-                        results = await ns.go.passTurn();
+                        ns.printf("[%s] %s", myLabel, choice.msg);
+                        results = playAsWhite ? await ns.go.passTurn(true) : await ns.go.passTurn();
                     }
                 }
             } else {
@@ -376,7 +417,7 @@ export async function main(ns) {
             lastOpponentResult = results;
             if (checkNewGame(ns, results)) {
                 playStyle = getStyle(ns);
-                mctsSession.reset();
+                if (workerPool) await workerPool.reset();
             }
         }
     }
@@ -404,7 +445,7 @@ export async function main(ns) {
             catch { ns.go.resetBoardState(opponent[Math.floor(Math.random() * opponent.length)], 13) }
             turn = 0
             ns.clearLog()
-            ns.printf("Playing as Black (X) vs %s (White / O) [13x13]", ns.go.getOpponent());
+            ns.printf("Playing as %s (%s) vs %s [13x13, threads=%d]", myLabel, playAsWhite ? "O" : "X", ns.go.getOpponent(), useLegacy ? 1 : workerThreads);
             return true
         }
         return false
@@ -1345,7 +1386,7 @@ export async function main(ns) {
         const [x, y] = attack.coords
         if (x === undefined) return false
         let mid = performance.now()
-        ns.printf("[Black] %s", attack.msg)
+        ns.printf("[%s] %s", myLabel, attack.msg)
         const results = await go_makeMove(ns, x, y);
         let END = performance.now()
         if (logtime) ns.printf("Time: Me: %s  Them: %s", formatTime(ns, mid - START, true), formatTime(ns, END - mid, true))
@@ -1363,7 +1404,7 @@ export async function main(ns) {
         try {
             let mid = performance.now()
             const results = await go_cheat_playTwoMoves(ns, s1x, s1y, s2x, s2y)
-            ns.printf("[Black] %s  Chance: %.2f%%  Result: %s", attack.msg, chance * 100, results.type);
+            ns.printf("[%s] %s  Chance: %.2f%%  Result: %s", myLabel, attack.msg, chance * 100, results.type);
             let END = performance.now()
             if (logtime) ns.printf("Time: Me: %s  Them: %s", formatTime(ns, mid - START, true), formatTime(ns, END - mid, true))
             START = performance.now()

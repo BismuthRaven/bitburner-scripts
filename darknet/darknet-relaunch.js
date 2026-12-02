@@ -9,7 +9,7 @@ import { CHILD_FILES, KNOWN_FILE, WORM, MIGRATE_WORKER, PHISH_WORKER, RAM_WORKER
 /** @param {NS} ns */
 export async function main(ns) {
   const [host, password, reportPort] = ns.args.map(String);
-  const report = (ok, message) => ns.writePort(Number(reportPort), JSON.stringify({ type: "relaunch", host, ok, message }));
+  const report = (ok, message) => ns.port.write(Number(reportPort), JSON.stringify({ type: "relaunch", host, ok, message }));
   if (!ns.dnet.connectToSession(host, password).success) {
     report(false, "its saved password no longer works. Its neighbours will re-crack it.");
     return;

@@ -36,6 +36,7 @@ export const CG_MODULES = [
     { id: "go", group: "Feature scripts", label: "IPvGO", by: ["D"], scripts: ["go.js"], desc: "Plays IPvGO for the faction bonuses (go.js)." },
     { id: "stats", group: "Feature scripts", label: "HUD stats", by: ["D"], scripts: ["stats.js"], desc: "Extra stats in the overview HUD (stats.js)." },
     { id: "darknet", group: "Feature scripts", label: "Darknet", by: ["AP"], scripts: ["darknet-daemon.js", "darknet/darknet-coordinator.js"], desc: "After the casino decision, with ~9 GB free on home: runs darknet-daemon.js --hand-off (coordinator + worm on darkweb, then it exits; the coordinator and worms carry on). Restarted if they die." },
+    { id: "ap-corp", group: "Feature scripts", label: "Corporation", by: ["AP"], scripts: ["corps/corp.js"], desc: "Once a corporation is available (BN3 or SF3.3 + $150b to self-fund), launches corp.js offloaded onto a non-home server to auto-run the 5 investment rounds. Off = --disable-corp behaviour." },
     // Periodic one-shot purchases / chores
     { id: "tor", group: "Daemon periodic", label: "Buy TOR", by: ["D"], scripts: ["Tasks/tor-manager.js"], desc: "Buys the TOR router (SF4)." },
     { id: "programs", group: "Daemon periodic", label: "Buy programs", by: ["D"], scripts: ["Tasks/program-manager.js"], desc: "Buys port crackers from the darkweb (SF4)." },

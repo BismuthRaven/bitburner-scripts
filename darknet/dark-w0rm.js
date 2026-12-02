@@ -261,7 +261,7 @@ const mineLocalFiles = (ns, state, host) => {
     } else {
       info(ns, `Note ${file} on ${host}: "${text}"`);
     }
-    ns.writePort(options["report-port"], JSON.stringify({ type: "note", host, file, text }));
+    ns.port.write(options["report-port"], JSON.stringify({ type: "note", host, file, text }));
   }
   for (const file of ns.ls(host, ".lit")) {
     if (state.minedFiles.has(file)) continue;
@@ -287,14 +287,14 @@ const mineLocalFiles = (ns, state, host) => {
 };
 /** Unleashes STORM_SEED.exe when ordered by the coordinator. Returns true if unleashed. */
 const unleashStormSeedIfOrdered = (ns, state, host) => {
-  const plan = parseKnown(ns.peek(options["control-port"])).storm;
+  const plan = parseKnown(ns.port.peek(options["control-port"])).storm;
   if (!plan || plan.host !== host || !ns.fileExists(STORM_SEED, host)) {
     return false;
   }
   const result = ns.dnet.unleashStormSeed();
   if (result.success) {
     state.warned.delete(STORM_SEED);
-    ns.writePort(options["report-port"], JSON.stringify({ type: "storm", host, ok: true, message: result.message }));
+    ns.port.write(options["report-port"], JSON.stringify({ type: "storm", host, ok: true, message: result.message }));
     toast(ns, "success", `DN: Webstorm: ${host}.`, `Unleashed ${STORM_SEED} on ${host}: refreshing the darknet for fresh caches and XP.`, true);
     return true;
   }
@@ -306,7 +306,7 @@ const unleashStormSeedIfOrdered = (ns, state, host) => {
  * target neighbour; our instance on it moves along. Returns true while busy with that.
  */
 const updateMigration = (ns, state, host) => {
-  const plan = parseKnown(ns.peek(options["control-port"])).migrate;
+  const plan = parseKnown(ns.port.peek(options["control-port"])).migrate;
   const processes = ns.ps(host);
   const running = processes.filter((process) => samePath(process.filename, MIGRATE_WORKER));
   const isOurs = plan && plan.from === host;
@@ -348,7 +348,7 @@ const updateMigration = (ns, state, host) => {
 };
 /** Applies or removes this server's stasis link on the coordinator's request (worker needs 12GB+; other workers stop to make room). Returns true while pending. */
 const updateStasisLink = (ns, state, host) => {
-  const control = parseKnown(ns.peek(options["control-port"]));
+  const control = parseKnown(ns.port.peek(options["control-port"]));
   const linked = ns.dnet.getStasisLinkedServers().includes(host);
   const shouldLink = (control.link ?? []).includes(host) && !linked;
   const shouldUnlink = (control.unlink ?? []).includes(host) && linked;

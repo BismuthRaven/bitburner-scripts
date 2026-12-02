@@ -306,7 +306,7 @@ export class GoBoard {
             root[p] = p;
             let prev = p;
             let count = 0;
-            let pl = 0, ls = 0, lq = 0;
+            let pl = 0, libTotal = 0, lq = 0;
 
             while (sp > 0) {
                 const cur = stack[--sp];
@@ -322,7 +322,7 @@ export class GoBoard {
                     if (nc === EMPTY) {
                         const v = np + 1;
                         pl++;
-                        ls += v;
+                        libTotal += v;
                         lq += v * v;
                     } else if (nc === c && root[np] === -1) {
                         root[np] = p;
@@ -333,7 +333,7 @@ export class GoBoard {
             next[prev] = p;
             cSize[p] = count;
             pLibs[p] = pl;
-            lSum[p] = ls;
+            lSum[p] = libTotal;
             lSq[p] = lq;
         }
     }
@@ -378,8 +378,8 @@ export class GoBoard {
     isChainInAtari(r) {
         const pl = this.pseudoLibs[r];
         if (pl <= 0) return false;
-        const ls = this.libSum[r];
-        return pl * this.libSqSum[r] === ls * ls;
+        const libTotal = this.libSum[r];
+        return pl * this.libSqSum[r] === libTotal * libTotal;
     }
 
     /** O(1) exact single liberty point for a chain known to be in atari. */
@@ -1258,10 +1258,297 @@ function generateCandidates(board, color, lastMove, controlledGrid, maxCandidate
 }
 
 /**
- * Persistent MCTS session state for tree reuse + LGRF persistence across turns in a game.
+ * Persistent MCTS session state for tree reuse + LGRF persistence across turns in a game,
+ * plus compact binary snapshot & byte-range delta sync across Web Workers.
  * Pass the same `MCTSSession` instance into `selectBestMove(..., { session })` each turn;
  * call `session.reset()` when a new game starts.
  */
+const SNAPSHOT_MAGIC = 0x474f534e; // 'GOSN'
+const DELTA_MAGIC = 0x474f444c;    // 'GODL'
+const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_HEADER_BYTES = 24;
+const SNAPSHOT_NODE_BYTES = 36;
+const SNAPSHOT_UNTRIED_BYTES = 8;
+const DELTA_HEADER_BYTES = 24;
+const DELTA_MERGE_GAP = 16;
+
+function fnv1aBuffer(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let h = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+}
+
+export function encodeTreeSnapshot(root, size, color, lgrB = null, lgrW = null, maxNodes = 16384) {
+    const n2 = size * size;
+    if (!root) return null;
+
+    // Breadth-first traversal (keeps top-of-tree intact if capped at maxNodes)
+    const nodes = [root];
+    const parentIdx = [-1];
+    let head = 0;
+    while (head < nodes.length && nodes.length < maxNodes) {
+        const cur = nodes[head];
+        const pIdx = head++;
+        if (cur.children && cur.children.length > 0) {
+            // Prioritize higher-visit children when near cap
+            const kids = nodes.length + cur.children.length > maxNodes
+                ? cur.children.slice().sort((a, b) => b.visits - a.visits)
+                : cur.children;
+            for (let i = 0; i < kids.length && nodes.length < maxNodes; i++) {
+                nodes.push(kids[i]);
+                parentIdx.push(pIdx);
+            }
+        }
+    }
+
+    // Group children contiguously per node in the flat record layout
+    const ordered = new Array(nodes.length);
+    const firstChild = new Int32Array(nodes.length).fill(-1);
+    const childCount = new Uint16Array(nodes.length);
+    const childLists = Array.from({ length: nodes.length }, () => []);
+    for (let i = 1; i < nodes.length; i++) childLists[parentIdx[i]].push(i);
+
+    ordered[0] = nodes[0];
+    const oldToNew = new Int32Array(nodes.length).fill(-1);
+    oldToNew[0] = 0;
+    let writePos = 1;
+    for (let newIdx = 0; newIdx < writePos; newIdx++) {
+        let origIdx = 0;
+        // Recover origIdx via parallel map
+        origIdx = ordered[newIdx]._snapOrigIdx ?? 0;
+        const kids = childLists[origIdx];
+        if (kids.length > 0) {
+            firstChild[newIdx] = writePos;
+            childCount[newIdx] = kids.length;
+            for (let k = 0; k < kids.length; k++) {
+                const childOrig = kids[k];
+                const childNode = nodes[childOrig];
+                childNode._snapOrigIdx = childOrig;
+                ordered[writePos] = childNode;
+                oldToNew[childOrig] = writePos++;
+            }
+        }
+    }
+    for (let i = 0; i < ordered.length; i++) delete ordered[i]._snapOrigIdx;
+
+    let untriedTotal = 0;
+    for (let i = 0; i < ordered.length; i++) {
+        untriedTotal += ordered[i].untriedMoves ? ordered[i].untriedMoves.length : 0;
+    }
+
+    const lgrBytes = n2 * 4; // Int16 lgrB[n2] + Int16 lgrW[n2]
+    const nodesOffset = SNAPSHOT_HEADER_BYTES;
+    const untriedOffset = nodesOffset + ordered.length * SNAPSHOT_NODE_BYTES;
+    const lgrOffset = untriedOffset + untriedTotal * SNAPSHOT_UNTRIED_BYTES;
+    const buffer = new ArrayBuffer(lgrOffset + lgrBytes);
+    const view = new DataView(buffer);
+
+    view.setUint32(0, SNAPSHOT_MAGIC, true);
+    view.setUint16(4, SNAPSHOT_VERSION, true);
+    view.setUint8(6, size);
+    view.setUint8(7, color);
+    view.setUint32(8, ordered.length, true);
+    view.setUint32(12, untriedTotal, true);
+    view.setUint32(16, n2, true);
+    view.setUint32(20, 0, true);
+
+    let uCursor = 0;
+    for (let i = 0; i < ordered.length; i++) {
+        const nd = ordered[i];
+        const off = nodesOffset + i * SNAPSHOT_NODE_BYTES;
+        const uList = nd.untriedMoves;
+        const uLen = uList === null ? -1 : uList.length;
+        view.setInt16(off, nd.move, true);
+        view.setUint8(off + 2, nd.playerJustMoved);
+        view.setInt8(off + 3, uList === null ? -1 : Math.min(127, uLen));
+        view.setFloat32(off + 4, nd.prior, true);
+        view.setUint32(off + 8, nd.visits >>> 0, true);
+        view.setFloat64(off + 12, nd.wins, true);
+        view.setUint32(off + 20, nd.raveVisits >>> 0, true);
+        view.setFloat32(off + 24, nd.raveWins, true);
+        view.setInt32(off + 28, firstChild[i], true);
+        view.setUint16(off + 32, childCount[i], true);
+        view.setUint16(off + 34, uLen > 0 ? uLen : 0, true);
+
+        if (uLen > 0) {
+            for (let u = 0; u < uLen; u++) {
+                const uOff = untriedOffset + (uCursor++) * SNAPSHOT_UNTRIED_BYTES;
+                view.setInt16(uOff, uList[u].move, true);
+                view.setInt16(uOff + 2, Math.round(uList[u].rawScore ?? 0), true);
+                view.setFloat32(uOff + 4, uList[u].prior, true);
+            }
+        }
+    }
+
+    for (let p = 0; p < n2; p++) {
+        view.setInt16(lgrOffset + p * 2, lgrB ? lgrB[p] : -1, true);
+        view.setInt16(lgrOffset + n2 * 2 + p * 2, lgrW ? lgrW[p] : -1, true);
+    }
+    return buffer;
+}
+
+export function decodeTreeSnapshot(buffer) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < SNAPSHOT_HEADER_BYTES) return null;
+    const view = new DataView(buffer);
+    if (view.getUint32(0, true) !== SNAPSHOT_MAGIC || view.getUint16(4, true) !== SNAPSHOT_VERSION) return null;
+
+    const size = view.getUint8(6);
+    const color = view.getUint8(7);
+    const nodeCount = view.getUint32(8, true);
+    const untriedTotal = view.getUint32(12, true);
+    const n2 = view.getUint32(16, true);
+    const nodesOffset = SNAPSHOT_HEADER_BYTES;
+    const untriedOffset = nodesOffset + nodeCount * SNAPSHOT_NODE_BYTES;
+    const lgrOffset = untriedOffset + untriedTotal * SNAPSHOT_UNTRIED_BYTES;
+    if (nodeCount === 0 || lgrOffset + n2 * 4 > buffer.byteLength) return null;
+
+    const nodes = new Array(nodeCount);
+    const firstChild = new Int32Array(nodeCount);
+    const childCount = new Uint16Array(nodeCount);
+    let uCursor = 0;
+
+    for (let i = 0; i < nodeCount; i++) {
+        const off = nodesOffset + i * SNAPSHOT_NODE_BYTES;
+        const move = view.getInt16(off, true);
+        const pjm = view.getUint8(off + 2);
+        const uFlag = view.getInt8(off + 3);
+        const prior = view.getFloat32(off + 4, true);
+        const nd = new MCTSNode(move, pjm, null, prior);
+        nd.visits = view.getUint32(off + 8, true);
+        nd.wins = view.getFloat64(off + 12, true);
+        nd.raveVisits = view.getUint32(off + 20, true);
+        nd.raveWins = view.getFloat32(off + 24, true);
+        firstChild[i] = view.getInt32(off + 28, true);
+        childCount[i] = view.getUint16(off + 32, true);
+        const uLen = view.getUint16(off + 34, true);
+        if (uFlag < 0) {
+            nd.untriedMoves = null;
+        } else {
+            const arr = new Array(uLen);
+            for (let u = 0; u < uLen; u++) {
+                const uOff = untriedOffset + (uCursor++) * SNAPSHOT_UNTRIED_BYTES;
+                arr[u] = {
+                    move: view.getInt16(uOff, true),
+                    rawScore: view.getInt16(uOff + 2, true),
+                    prior: view.getFloat32(uOff + 4, true),
+                };
+            }
+            nd.untriedMoves = arr;
+        }
+        nodes[i] = nd;
+    }
+
+    for (let i = 0; i < nodeCount; i++) {
+        const fc = firstChild[i];
+        const cc = childCount[i];
+        if (cc > 0 && fc >= 0 && fc + cc <= nodeCount) {
+            const kids = new Array(cc);
+            for (let k = 0; k < cc; k++) {
+                const ch = nodes[fc + k];
+                ch.parent = nodes[i];
+                kids[k] = ch;
+            }
+            nodes[i].children = kids;
+        } else if (nodes[i].untriedMoves !== null) {
+            nodes[i].children = [];
+        }
+    }
+
+    const lgrB = new Int16Array(n2);
+    const lgrW = new Int16Array(n2);
+    for (let p = 0; p < n2; p++) {
+        lgrB[p] = view.getInt16(lgrOffset + p * 2, true);
+        lgrW[p] = view.getInt16(lgrOffset + n2 * 2 + p * 2, true);
+    }
+    return { root: nodes[0], size, color, lgrB, lgrW, nodeCount };
+}
+
+export function encodeSnapshotDelta(baseBuffer, nextBuffer) {
+    if (!(baseBuffer instanceof ArrayBuffer) || !(nextBuffer instanceof ArrayBuffer)) {
+        return { type: 'full', buffer: nextBuffer };
+    }
+    const baseBytes = new Uint8Array(baseBuffer);
+    const nextBytes = new Uint8Array(nextBuffer);
+    const ranges = [];
+    let start = -1, lastChanged = -1;
+    for (let i = 0; i < nextBytes.length; i++) {
+        const b = i < baseBytes.length ? baseBytes[i] : 0;
+        if (nextBytes[i] === b) continue;
+        if (start < 0) start = i;
+        else if (i - lastChanged > DELTA_MERGE_GAP + 1) {
+            ranges.push([start, lastChanged + 1]);
+            start = i;
+        }
+        lastChanged = i;
+    }
+    if (start >= 0) ranges.push([start, lastChanged + 1]);
+
+    let byteLen = DELTA_HEADER_BYTES;
+    for (let i = 0; i < ranges.length; i++) byteLen += 8 + (ranges[i][1] - ranges[i][0]);
+    if (byteLen >= nextBuffer.byteLength) {
+        return { type: 'full', buffer: nextBuffer };
+    }
+
+    const deltaBuf = new ArrayBuffer(byteLen);
+    const view = new DataView(deltaBuf);
+    view.setUint32(0, DELTA_MAGIC, true);
+    view.setUint16(4, SNAPSHOT_VERSION, true);
+    view.setUint16(6, 0, true);
+    view.setUint32(8, baseBuffer.byteLength, true);
+    view.setUint32(12, nextBuffer.byteLength, true);
+    view.setUint32(16, fnv1aBuffer(baseBuffer), true);
+    view.setUint32(20, ranges.length, true);
+
+    let off = DELTA_HEADER_BYTES;
+    const out = new Uint8Array(deltaBuf);
+    for (let i = 0; i < ranges.length; i++) {
+        const [rs, re] = ranges[i];
+        const len = re - rs;
+        view.setUint32(off, rs, true);
+        view.setUint32(off + 4, len, true);
+        off += 8;
+        out.set(nextBytes.subarray(rs, re), off);
+        off += len;
+    }
+    return { type: 'delta', buffer: deltaBuf };
+}
+
+export function applySnapshotDelta(baseBuffer, update) {
+    if (!update || !(update.buffer instanceof ArrayBuffer)) return null;
+    if (update.type === 'full') return update.buffer;
+    if (update.type !== 'delta' || !(baseBuffer instanceof ArrayBuffer)) return null;
+
+    const view = new DataView(update.buffer);
+    if (update.buffer.byteLength < DELTA_HEADER_BYTES ||
+        view.getUint32(0, true) !== DELTA_MAGIC ||
+        view.getUint16(4, true) !== SNAPSHOT_VERSION ||
+        view.getUint32(8, true) !== baseBuffer.byteLength ||
+        view.getUint32(16, true) !== fnv1aBuffer(baseBuffer)) {
+        return null;
+    }
+    const nextLen = view.getUint32(12, true);
+    const rangeCount = view.getUint32(20, true);
+    const outBuf = new ArrayBuffer(nextLen);
+    const out = new Uint8Array(outBuf);
+    out.set(new Uint8Array(baseBuffer, 0, Math.min(baseBuffer.byteLength, nextLen)));
+
+    let off = DELTA_HEADER_BYTES;
+    for (let i = 0; i < rangeCount; i++) {
+        if (off + 8 > update.buffer.byteLength) return null;
+        const rs = view.getUint32(off, true);
+        const len = view.getUint32(off + 4, true);
+        off += 8;
+        if (rs + len > nextLen || off + len > update.buffer.byteLength) return null;
+        out.set(new Uint8Array(update.buffer, off, len), rs);
+        off += len;
+    }
+    return off === update.buffer.byteLength ? outBuf : null;
+}
+
 export class MCTSSession {
     constructor() {
         this.reset();
@@ -1275,16 +1562,20 @@ export class MCTSSession {
         this.lastChosenMove = -2;
         this.lgrB = null;
         this.lgrW = null;
+        this.sharedSnapshot = null;
     }
 
     /**
-     * Try to advance the saved tree by 2 plies (our last move -> opponent's reply)
-     * and verify the resulting board matches the live board hash (guards against cheats/resets).
+     * Try to advance the saved tree by 2 plies (our last move -> opponent's reply).
      */
     tryReuse(rootBoard, color, oppMove, oppPassed) {
         if (!this.root || this.size !== rootBoard.size || this.color !== color) {
             this.root = null;
             return null;
+        }
+        if (this.root.move === -2 && this.lastChosenMove === -2) {
+            // Already imported/advanced to the current root via snapshot sync
+            return this.root;
         }
         // Step 1: advance through our own chosen move
         const myNode = this._findChild(this.root, this.lastChosenMove);
@@ -1298,7 +1589,78 @@ export class MCTSSession {
         // Detach parent to allow GC of old tree branches
         nextRoot.parent = null;
         nextRoot.move = -2;
+        this.root = nextRoot;
+        this.lastChosenMove = -2;
         return nextRoot;
+    }
+
+    /**
+     * Advance to (myMove -> oppMove) and export a binary snapshot update (full or byte-range delta).
+     */
+    exportSubtreeUpdate(chosenMove, oppMove, oppPassed, allowDelta = true, maxNodes = 16384) {
+        if (!this.root) {
+            this.sharedSnapshot = null;
+            return { type: 'reset', buffer: new ArrayBuffer(0) };
+        }
+        let nextRoot = null;
+        if (chosenMove === -2 && this.root.move === -2) {
+            // Already advanced to the target root on an earlier export retry (`allowDelta = false`)
+            nextRoot = this.root;
+        } else {
+            const myNode = this._findChild(this.root, chosenMove);
+            const oppIdx = oppPassed ? -1 : oppMove;
+            nextRoot = myNode ? this._findChild(myNode, oppIdx) : null;
+        }
+        if (!nextRoot) {
+            this.root = null;
+            this.sharedSnapshot = null;
+            return { type: 'reset', buffer: new ArrayBuffer(0) };
+        }
+        nextRoot.parent = null;
+        nextRoot.move = -2;
+        this.root = nextRoot;
+        this.lastChosenMove = -2;
+
+        const snap = encodeTreeSnapshot(nextRoot, this.size, this.color, this.lgrB, this.lgrW, maxNodes);
+        if (!snap) {
+            this.sharedSnapshot = null;
+            return { type: 'reset', buffer: new ArrayBuffer(0) };
+        }
+        const update = (allowDelta && this.sharedSnapshot)
+            ? encodeSnapshotDelta(this.sharedSnapshot, snap)
+            : { type: 'full', buffer: snap };
+        // Retain an un-transferred copy as base for future deltas
+        this.sharedSnapshot = snap.slice(0);
+        return update.type === 'full' ? { type: 'full', buffer: snap } : update;
+    }
+
+    /**
+     * Import a binary snapshot update (full or delta) from the tree-owning worker.
+     * Returns number of imported nodes (>= 0), or -1 if delta base mismatched.
+     */
+    importSubtreeUpdate(update) {
+        if (!update || update.type === 'reset') {
+            this.reset();
+            return 0;
+        }
+        const fullBuf = applySnapshotDelta(this.sharedSnapshot, update);
+        if (!fullBuf) {
+            this.sharedSnapshot = null;
+            return -1;
+        }
+        const decoded = decodeTreeSnapshot(fullBuf);
+        if (!decoded) {
+            this.sharedSnapshot = null;
+            return -1;
+        }
+        this.sharedSnapshot = fullBuf.slice(0);
+        this.root = decoded.root;
+        this.size = decoded.size;
+        this.color = decoded.color;
+        this.lastChosenMove = -2;
+        this.lgrB = decoded.lgrB;
+        this.lgrW = decoded.lgrW;
+        return decoded.nodeCount;
     }
 
     _findChild(node, move) {
@@ -1340,18 +1702,23 @@ export function selectBestMove(boardStrings, options = {}) {
         komi = 5.5,
         previousMove = null,
         opponentPassed = false,
-        timeBudgetMs = 250,
-        maxIterations = 12000,
+        timeBudgetMs = 200,
+        maxIterations = 5000,
         color = BLACK,
         analysis = null,
         session = null,
+        precomputedCandidates = null,
+        rootTasks = null,
+        workerIndex = 0,
+        rngSeed = 0,
+        returnChildren = false,
     } = options;
 
     const rootBoard = GoBoard.fromStrings(boardStrings, moveHistory);
     const size = rootBoard.size;
     const n2 = rootBoard.n2;
     const lastMove = previousMove ? previousMove[0] * size + previousMove[1] : -1;
-    const info = analysis ?? rootBoard.analyze(color);
+    const info = precomputedCandidates ? analysis : (analysis ?? rootBoard.analyze(color));
 
     let emptyCount = 0;
     let stoneCount = 0;
@@ -1361,81 +1728,120 @@ export function selectBestMove(boardStrings, options = {}) {
         else if (c === BLACK || c === WHITE) stoneCount++;
     }
 
-    // Smart pass: if opponent just passed and we are already winning on the board, pass to win immediately!
-    const currentScore = rootBoard.score(komi);
-    const myLead = color === BLACK ? currentScore.diff : -currentScore.diff;
-    if (opponentPassed && myLead > 0) {
-        if (session) session.reset();
-        return {
-            type: 'pass',
-            winRate: 1.0,
-            iterations: 0,
-            reusedVisits: 0,
-            msg: `Smart Pass (opponent passed, leading by ${myLead.toFixed(1)})`
-        };
-    }
+    if (!precomputedCandidates) {
+        // Smart pass: if opponent just passed and we are already winning on the board, pass to win immediately!
+        const currentScore = rootBoard.score(komi);
+        const myLead = color === BLACK ? currentScore.diff : -currentScore.diff;
+        if (opponentPassed && myLead > 0) {
+            if (session) session.reset();
+            return {
+                type: 'pass',
+                winRate: 1.0,
+                iterations: 0,
+                reusedVisits: 0,
+                msg: `Smart Pass (opponent passed, leading by ${myLead.toFixed(1)})`
+            };
+        }
 
-    // Fast opening book for completely empty / very early corners
-    if (stoneCount < 4) {
-        const starPts = size === 13
-            ? [[3, 3], [9, 9], [3, 9], [9, 3], [6, 6], [2, 2], [10, 10]]
-            : size === 9
-                ? [[2, 2], [6, 6], [2, 6], [6, 2], [4, 4]]
-                : size === 7
-                    ? [[2, 2], [4, 4], [2, 4], [4, 2], [3, 3]]
-                    : [[2, 2], [1, 1], [3, 3], [1, 3], [3, 1]];
-        for (const [sx, sy] of starPts) {
-            const p = sx * size + sy;
-            if (rootBoard.cells[p] === EMPTY && rootBoard.isLegal(p, color, true)) {
-                const ns = rootBoard.nbr[p];
-                let clear = true;
-                for (let i = 0; i < ns.length; i++) if (rootBoard.cells[ns[i]] !== EMPTY) { clear = false; break; }
-                if (clear) {
-                    if (session) session.reset();
-                    return { type: 'move', x: sx, y: sy, winRate: 0.55, iterations: 0, reusedVisits: 0, msg: `Opening Star (${sx},${sy})` };
+        // Fast opening book for completely empty / very early corners
+        if (stoneCount < 4) {
+            const starPts = size === 19
+                ? [[3, 3], [15, 15], [3, 15], [15, 3], [9, 9], [3, 9], [15, 9], [9, 3], [9, 15]]
+                : size === 13
+                    ? [[3, 3], [9, 9], [3, 9], [9, 3], [6, 6], [2, 2], [10, 10]]
+                    : size === 9
+                        ? [[2, 2], [6, 6], [2, 6], [6, 2], [4, 4]]
+                        : size === 7
+                            ? [[2, 2], [4, 4], [2, 4], [4, 2], [3, 3]]
+                            : [[2, 2], [1, 1], [3, 3], [1, 3], [3, 1]];
+            for (const [sx, sy] of starPts) {
+                const p = sx * size + sy;
+                if (rootBoard.cells[p] === EMPTY && rootBoard.isLegal(p, color, true)) {
+                    const ns = rootBoard.nbr[p];
+                    let clear = true;
+                    for (let i = 0; i < ns.length; i++) if (rootBoard.cells[ns[i]] !== EMPTY) { clear = false; break; }
+                    if (clear) {
+                        if (session) session.reset();
+                        return { type: 'move', x: sx, y: sy, winRate: 0.55, iterations: 0, reusedVisits: 0, msg: `Opening Star (${sx},${sy})` };
+                    }
                 }
             }
         }
     }
 
-    // Generate root candidates (with ladder check enabled at root)
-    const maxRootCandidates = size <= 7 ? 20 : size <= 9 ? 22 : 24;
-    const candidates = generateCandidates(rootBoard, color, lastMove, info.controlled, maxRootCandidates, true, true);
+    let candidates;
+    if (precomputedCandidates) {
+        candidates = precomputedCandidates.map(c => ({ ...c }));
+    } else {
+        // Generate root candidates (with ladder check enabled at root)
+        const maxRootCandidates = size <= 7 ? 20 : size <= 9 ? 22 : 24;
+        candidates = generateCandidates(rootBoard, color, lastMove, info.controlled, maxRootCandidates, true, true);
 
-    if (candidates.length === 0) {
-        if (session) session.reset();
-        return {
-            type: 'pass',
-            winRate: myLead > 0 ? 1 : 0,
-            iterations: 0,
-            reusedVisits: 0,
-            msg: 'Pass (no useful moves)'
-        };
-    }
+        const currentScore = rootBoard.score(komi);
+        const myLead = color === BLACK ? currentScore.diff : -currentScore.diff;
+        if (candidates.length === 0) {
+            if (session) session.reset();
+            return {
+                type: 'pass',
+                winRate: myLead > 0 ? 1 : 0,
+                iterations: 0,
+                reusedVisits: 0,
+                msg: 'Pass (no useful moves)'
+            };
+        }
 
-    if (candidates.length === 1) {
-        const p = candidates[0].move;
-        if (session) session.reset();
-        return {
-            type: 'move',
-            x: (p / size) | 0,
-            y: p % size,
-            winRate: 0.5,
-            iterations: 0,
-            reusedVisits: 0,
-            msg: `Forced Move (${(p / size) | 0},${p % size})`
-        };
-    }
+        if (candidates.length === 1) {
+            const p = candidates[0].move;
+            if (session) session.reset();
+            return {
+                type: 'move',
+                x: (p / size) | 0,
+                y: p % size,
+                winRate: 0.5,
+                iterations: 0,
+                reusedVisits: 0,
+                msg: `Forced Move (${(p / size) | 0},${p % size})`
+            };
+        }
 
-    // Include pass as a candidate in late game if there are few contested points
-    let contestedCount = 0;
-    for (let x = 0; x < size; x++) {
-        for (let y = 0; y < size; y++) {
-            if (info.controlled[x][y] === '?') contestedCount++;
+        // Include pass as a candidate in late game if there are few contested points
+        let contestedCount = 0;
+        for (let x = 0; x < size; x++) {
+            for (let y = 0; y < size; y++) {
+                if (info.controlled[x][y] === '?') contestedCount++;
+            }
+        }
+        if (contestedCount <= 4 && myLead > 0) {
+            candidates.push({ move: -1, prior: 0.4, rawScore: 0 });
         }
     }
-    if (contestedCount <= 4 && myLead > 0) {
-        candidates.push({ move: -1, prior: 0.4, rawScore: 0 });
+
+    // Filter candidates if worker has assigned rootTasks
+    let allowedRootSet = null;
+    let taskByMove = null;
+    let forceTaskQuota = false;
+    if (rootTasks && rootTasks.length > 0) {
+        allowedRootSet = new Set();
+        taskByMove = new Map();
+        for (let i = 0; i < rootTasks.length; i++) {
+            const t = rootTasks[i];
+            if (t.weight > 0) {
+                allowedRootSet.add(t.move);
+                taskByMove.set(t.move, t);
+                if (t.quotaDriven) forceTaskQuota = true;
+            }
+        }
+        candidates = candidates.filter(c => allowedRootSet.has(c.move));
+        if (candidates.length === 0) {
+            return {
+                type: 'pass',
+                winRate: 0.5,
+                iterations: 0,
+                reusedVisits: 0,
+                children: [],
+                msg: 'Worker idle (no assigned candidates)'
+            };
+        }
     }
 
     // Tree reuse: try advancing saved tree by 2 plies and filter out any children now illegal (superko)
@@ -1444,16 +1850,30 @@ export function selectBestMove(boardStrings, options = {}) {
     if (session) {
         root = session.tryReuse(rootBoard, color, lastMove, opponentPassed);
         if (root) {
-            reusedVisits = root.visits;
-            // Filter reused children against exact root legality (handles superko) & merge fresh root candidates
+            // Filter reused children against exact root legality (handles superko) & worker assignment
             const legalSet = new Set(candidates.map(c => c.move));
             if (root.children) {
-                root.children = root.children.filter(ch => ch.move === -1 ? legalSet.has(-1) : rootBoard.isLegal(ch.move, color, true));
+                root.children = root.children.filter(ch => {
+                    if (!legalSet.has(ch.move)) return false;
+                    const spec = taskByMove ? taskByMove.get(ch.move) : null;
+                    // Only discard reused subtree when acting as a quota-driven non-canonical lane (M <= W)
+                    if (spec && spec.quotaDriven && !spec.canonical) return false;
+                    return ch.move === -1 ? true : rootBoard.isLegal(ch.move, color, true);
+                });
             } else {
                 root.children = [];
             }
             const existing = new Set(root.children.map(ch => ch.move));
             root.untriedMoves = candidates.filter(c => !existing.has(c.move));
+            // Recompute root visits from surviving children so UCT stays calibrated
+            let sumV = 0, sumW = 0;
+            for (let i = 0; i < root.children.length; i++) {
+                sumV += root.children[i].visits;
+                sumW += root.children[i].wins;
+            }
+            root.visits = sumV;
+            root.wins = sumW;
+            reusedVisits = sumV;
         }
     }
     if (!root) {
@@ -1473,8 +1893,8 @@ export function selectBestMove(boardStrings, options = {}) {
         lgrW = new Int16Array(n2).fill(-1);
     }
 
-    // Fast xorshift32 PRNG for playouts
-    let seed = ((Date.now() ^ (stoneCount * 2654435761)) >>> 0) || 123456789;
+    // Fast xorshift32 PRNG for playouts (decorrelated per workerIndex)
+    let seed = (((rngSeed || Date.now()) ^ Math.imul(stoneCount + 1, 2654435761) ^ Math.imul(workerIndex + 1, 0x9e3779b1)) >>> 0) || 123456789;
     const rng = () => {
         seed ^= seed << 13;
         seed ^= seed >>> 17;
@@ -1490,12 +1910,39 @@ export function selectBestMove(boardStrings, options = {}) {
     const playoutMoves = new Int16Array(maxPlies);
     const playoutColors = new Int8Array(maxPlies);
 
+    // Pre-expand all assigned root tasks ONLY when forcing fixed lane quotas (cramped board with M < W)
+    let taskStates = null;
+    let totalTaskWeight = 0;
+    if (forceTaskQuota && taskByMove && taskByMove.size > 0) {
+        while (root.untriedMoves && root.untriedMoves.length > 0) {
+            const next = root.untriedMoves.shift();
+            if (next.move >= 0 && !rootBoard.isLegal(next.move, color, false)) continue;
+            root.children.push(new MCTSNode(next.move, color, root, next.prior));
+        }
+        taskStates = [];
+        for (let i = 0; i < root.children.length; i++) {
+            const ch = root.children[i];
+            const spec = taskByMove.get(ch.move);
+            if (!spec) continue;
+            const w = Math.max(0.01, spec.weight);
+            totalTaskWeight += w;
+            taskStates.push({
+                child: ch,
+                weight: w,
+                laneIndex: spec.laneIndex ?? 0,
+                laneCount: spec.laneCount ?? 1,
+                used: 0,
+            });
+        }
+    }
+
     const startTime = performance.now();
     const deadline = startTime + timeBudgetMs;
     const exploreC = 0.55;
     const raveK = size <= 9 ? 150 : 300;
     const priorWeight = 6.0;
     let iterations = 0;
+    let totalTaskUsed = 0;
 
     while (iterations < maxIterations) {
         if ((iterations & 15) === 0 && performance.now() >= deadline) break;
@@ -1505,6 +1952,38 @@ export function selectBestMove(boardStrings, options = {}) {
         let node = root;
         let simColor = color;
         let simLastMove = lastMove;
+        let activeLaneCount = 1;
+        let activeLaneIndex = 0;
+
+        // Optional root task scheduler (Deficit Round-Robin across worker's owned/helper root moves)
+        if (taskStates && taskStates.length > 0) {
+            let pick = taskStates[0];
+            let bestDeficit = -1e9;
+            const targetScale = totalTaskUsed + 1;
+            for (let i = 0; i < taskStates.length; i++) {
+                const ts = taskStates[i];
+                const deficit = (ts.weight / totalTaskWeight) * targetScale - ts.used;
+                if (deficit > bestDeficit) {
+                    bestDeficit = deficit;
+                    pick = ts;
+                }
+            }
+            pick.used++;
+            totalTaskUsed++;
+            activeLaneCount = pick.laneCount;
+            activeLaneIndex = pick.laneIndex;
+            node = pick.child;
+            if (node.move >= 0) {
+                sim.play(node.move, simColor, false);
+                amafB[node.move] = simColor === BLACK ? iterations : amafB[node.move];
+                amafW[node.move] = simColor === WHITE ? iterations : amafW[node.move];
+                simLastMove = node.move;
+            } else {
+                sim.pass();
+                simLastMove = -1;
+            }
+            simColor = 3 - simColor;
+        }
 
         // 1. Selection (UCT + RAVE + tactical prior)
         while (node.untriedMoves !== null && node.untriedMoves.length === 0 && node.children.length > 0) {
@@ -1515,6 +1994,11 @@ export function selectBestMove(boardStrings, options = {}) {
 
             for (let i = 0; i < node.children.length; i++) {
                 const ch = node.children[i];
+                if (ch.visits === 0) {
+                    const ucb0 = 100 + priorWeight * ch.prior;
+                    if (ucb0 > bestScore) { bestScore = ucb0; bestChild = ch; }
+                    continue;
+                }
                 const rawWin = isBlackTurn ? (ch.wins / ch.visits) : (1 - ch.wins / ch.visits);
                 let val = rawWin;
                 if (ch.raveVisits > 0) {
@@ -1544,9 +2028,25 @@ export function selectBestMove(boardStrings, options = {}) {
             simColor = 3 - simColor;
         }
 
-        // 2. Expansion (progressive: expand only once node has been visited >= 2 times, or at root)
-        if (node.untriedMoves === null && (node === root || node.visits >= 2)) {
-            const cands = generateCandidates(sim, simColor, simLastMove, null, 12, false, false);
+        // 2. Expansion (progressive: expand only once node has been visited >= 2 times, or at root/response)
+        const isRootChild = node.parent === root;
+        if (isRootChild && taskByMove) {
+            const spec = taskByMove.get(node.move);
+            if (spec) {
+                activeLaneCount = spec.laneCount ?? 1;
+                activeLaneIndex = spec.laneIndex ?? 0;
+            }
+        }
+        if (node.untriedMoves === null && (node === root || node.visits >= 2 || (isRootChild && activeLaneCount > 1 && node.visits >= 1))) {
+            let cands = generateCandidates(sim, simColor, simLastMove, null, 12, false, false);
+            // Disjoint response lanes: when multiple workers share a heavy root move, partition opponent replies!
+            if (isRootChild && activeLaneCount > 1 && cands.length >= activeLaneCount) {
+                const laneCands = [];
+                for (let i = activeLaneIndex; i < cands.length; i += activeLaneCount) {
+                    laneCands.push(cands[i]);
+                }
+                if (laneCands.length > 0) cands = laneCands;
+            }
             node.untriedMoves = cands;
             node.children = [];
         }
@@ -1560,7 +2060,18 @@ export function selectBestMove(boardStrings, options = {}) {
                     }
                     simLastMove = next.move;
                 } else {
-                    continue;
+                    // Illegal candidate (e.g. from reused tree before a ko/capture): backprop 0-playout or skip cleanly
+                    // If all untriedMoves were exhausted and children is empty, add a pass fallback so node never livelocks
+                    if (node.untriedMoves.length === 0 && node.children.length === 0) {
+                        sim.pass();
+                        simLastMove = -1;
+                        const passChild = new MCTSNode(-1, simColor, node, 0.2);
+                        node.children.push(passChild);
+                        node = passChild;
+                        simColor = 3 - simColor;
+                    } else {
+                        continue;
+                    }
                 }
             } else {
                 sim.pass();
@@ -1601,6 +2112,7 @@ export function selectBestMove(boardStrings, options = {}) {
     const isBlack = color === BLACK;
     for (let i = 0; i < root.children.length; i++) {
         const ch = root.children[i];
+        if (ch.visits === 0) continue;
         const chWr = isBlack ? (ch.wins / ch.visits) : (1 - ch.wins / ch.visits);
         if (!best || ch.visits > best.visits || (ch.visits === best.visits && chWr > best.wr)) {
             best = { node: ch, visits: ch.visits, wr: chWr };
@@ -1615,6 +2127,30 @@ export function selectBestMove(boardStrings, options = {}) {
         session.lastChosenMove = best ? best.node.move : -1;
     }
 
+    let serializedChildren = undefined;
+    if (returnChildren) {
+        serializedChildren = new Array(root.children.length);
+        for (let i = 0; i < root.children.length; i++) {
+            const ch = root.children[i];
+            const spec = taskByMove ? taskByMove.get(ch.move) : null;
+            const replyMoves = (spec && spec.laneCount > 1 && ch.children)
+                ? ch.children.filter(rc => rc.visits > 0).map(rc => rc.move)
+                : null;
+            serializedChildren[i] = {
+                move: ch.move,
+                prior: ch.prior,
+                visits: ch.visits,
+                wins: ch.wins,
+                raveVisits: ch.raveVisits,
+                raveWins: ch.raveWins,
+                laneIndex: spec ? spec.laneIndex : 0,
+                laneCount: spec ? spec.laneCount : 1,
+                quotaDriven: Boolean(spec?.quotaDriven),
+                replyMoves,
+            };
+        }
+    }
+
     const reuseTag = reusedVisits > 0 ? `+${reusedVisits}r` : '';
     if (!best || best.node.move < 0) {
         return {
@@ -1622,6 +2158,7 @@ export function selectBestMove(boardStrings, options = {}) {
             winRate: best ? best.wr : 0.5,
             iterations,
             reusedVisits,
+            children: serializedChildren,
             msg: `MCTS Pass (${iterations}${reuseTag} sims, wr=${((best?.wr ?? 0.5) * 100).toFixed(1)}%)`
         };
     }
@@ -1635,25 +2172,444 @@ export function selectBestMove(boardStrings, options = {}) {
         winRate: best.wr,
         iterations,
         reusedVisits,
+        children: serializedChildren,
         msg: `MCTS (${mx},${my}) [${iterations}${reuseTag} sims, v=${best.visits}, wr=${(best.wr * 100).toFixed(1)}%]`
     };
 }
 
 /**
- * Finds the best SnakeEyes cheat target: an enemy chain with exactly 2 liberties and >= minKilled stones.
- * Fixed version: scans full board (0..size-1, not 0..size-2) and finds exact 2 distinct liberties cleanly.
+ * Pre-search host check + root candidate generator for parallel MCTS workers.
+ * Returns `{ immediate }` if an instant decision applies (smart pass, star opening, 0/1 candidate),
+ * otherwise `{ candidates, size, myLead }` to distribute across the worker pool.
  */
-export function findSnakeEyesTarget(boardStrings, minKilled = 5) {
+export function prepareRootSearch(boardStrings, options = {}) {
+    const {
+        moveHistory = null,
+        komi = 5.5,
+        previousMove = null,
+        opponentPassed = false,
+        color = BLACK,
+        analysis = null,
+    } = options;
+
+    const rootBoard = GoBoard.fromStrings(boardStrings, moveHistory);
+    const size = rootBoard.size;
+    const n2 = rootBoard.n2;
+    const lastMove = previousMove ? previousMove[0] * size + previousMove[1] : -1;
+    const info = analysis ?? rootBoard.analyze(color);
+
+    let stoneCount = 0;
+    for (let p = 0; p < n2; p++) {
+        const c = rootBoard.cells[p];
+        if (c === BLACK || c === WHITE) stoneCount++;
+    }
+
+    const currentScore = rootBoard.score(komi);
+    const myLead = color === BLACK ? currentScore.diff : -currentScore.diff;
+    if (opponentPassed && myLead > 0) {
+        return {
+            immediate: {
+                type: 'pass',
+                winRate: 1.0,
+                iterations: 0,
+                reusedVisits: 0,
+                workers: 0,
+                msg: `Smart Pass (opponent passed, leading by ${myLead.toFixed(1)})`
+            }
+        };
+    }
+
+    if (stoneCount < 4) {
+        const starPts = size === 19
+            ? [[3, 3], [15, 15], [3, 15], [15, 3], [9, 9], [3, 9], [15, 9], [9, 3], [9, 15]]
+            : size === 13
+                ? [[3, 3], [9, 9], [3, 9], [9, 3], [6, 6], [2, 2], [10, 10]]
+                : size === 9
+                    ? [[2, 2], [6, 6], [2, 6], [6, 2], [4, 4]]
+                    : size === 7
+                        ? [[2, 2], [4, 4], [2, 4], [4, 2], [3, 3]]
+                        : [[2, 2], [1, 1], [3, 3], [1, 3], [3, 1]];
+        for (const [sx, sy] of starPts) {
+            const p = sx * size + sy;
+            if (rootBoard.cells[p] === EMPTY && rootBoard.isLegal(p, color, true)) {
+                const ns = rootBoard.nbr[p];
+                let clear = true;
+                for (let i = 0; i < ns.length; i++) if (rootBoard.cells[ns[i]] !== EMPTY) { clear = false; break; }
+                if (clear) {
+                    return {
+                        immediate: {
+                            type: 'move',
+                            x: sx,
+                            y: sy,
+                            winRate: 0.55,
+                            iterations: 0,
+                            reusedVisits: 0,
+                            workers: 0,
+                            msg: `Opening Star (${sx},${sy})`
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    const maxRootCandidates = size <= 7 ? 20 : size <= 9 ? 22 : 24;
+    const candidates = generateCandidates(rootBoard, color, lastMove, info.controlled, maxRootCandidates, true, true);
+
+    if (candidates.length === 0) {
+        return {
+            immediate: {
+                type: 'pass',
+                winRate: myLead > 0 ? 1 : 0,
+                iterations: 0,
+                reusedVisits: 0,
+                workers: 0,
+                msg: 'Pass (no useful moves)'
+            }
+        };
+    }
+
+    if (candidates.length === 1) {
+        const p = candidates[0].move;
+        return {
+            immediate: {
+                type: 'move',
+                x: (p / size) | 0,
+                y: p % size,
+                winRate: 0.5,
+                iterations: 0,
+                reusedVisits: 0,
+                workers: 0,
+                msg: `Forced Move (${(p / size) | 0},${p % size})`
+            }
+        };
+    }
+
+    let contestedCount = 0;
+    for (let x = 0; x < size; x++) {
+        for (let y = 0; y < size; y++) {
+            if (info.controlled[x][y] === '?') contestedCount++;
+        }
+    }
+    if (contestedCount <= 4 && myLead > 0) {
+        candidates.push({ move: -1, prior: 0.4, rawScore: 0 });
+    }
+
+    return { immediate: null, candidates, size, myLead };
+}
+
+/**
+ * SphyxOS-style Adaptive Root + Disjoint Response Lane Partitioner:
+ *  - Wide boards (`candidates.length > workerCount`, e.g. 9x9/13x13/19x19 opening & midgame):
+ *    Shared top-tier core (top 4 candidates evaluated by all workers via UCT+RAVE for rock-solid
+ *    visit consensus) + zig-zag partitioned canonical ownership of remaining candidates so workers
+ *    explore distinct secondary branches without wasting budget duplicating all 24 root moves.
+ *  - Cramped / small boards (`candidates.length <= workerCount`, e.g. 5x5 or late endgame):
+ *    Assigns canonical root move ownership round-robin and distributes spare workers as disjoint
+ *    opponent response lanes (`laneIndex / laneCount`) on the highest-prior moves so zero workers sit idle!
+ */
+export function buildRootWorkPlan(candidates, workerCount, mode = 'lanes') {
+    const W = Math.max(1, workerCount | 0);
+    const tasks = Array.from({ length: W }, () => []);
+    const ownerByMove = new Map();
+    if (!candidates || candidates.length === 0) {
+        return { tasks, ownerByMove, activeWorkers: 0 };
+    }
+
+    const M = candidates.length;
+    if (W === 1 || mode === 'root') {
+        ownerByMove.set(-1, 0);
+        for (let i = 0; i < M; i++) ownerByMove.set(candidates[i].move, i % W);
+        return { tasks: null, ownerByMove, activeWorkers: W };
+    }
+
+    // Wide-board regime (M > W):
+    //Partition secondary candidates (beyond the top 6 consensus core) round-robin across workers!
+    // On 13x13 / 19x19 with short time budgets (e.g. 40-100ms), forcing every worker to expand all 24 root
+    // candidates eats ~10-15% of each worker's playouts on low-prior tail moves. Giving every worker the
+    // top-6 candidates + 2-3 unique secondary candidates reduces root width from 24 -> 9 per worker,
+    // letting every worker reach 2.5x deeper tree search on the main contenders while still covering all 24 moves!
+    if (M > W) {
+        const coreCount = Math.min(M, 6);
+        for (let i = 0; i < M; i++) {
+            const band = (i / W) | 0;
+            const canonicalOwner = (band & 1) === 0 ? (i % W) : (W - 1 - (i % W));
+            ownerByMove.set(candidates[i].move, canonicalOwner);
+            if (i < coreCount) {
+                for (let w = 0; w < W; w++) {
+                    tasks[w].push({
+                        move: candidates[i].move,
+                        weight: 1.0,
+                        canonical: w === canonicalOwner,
+                        worker: w,
+                        laneIndex: 0,
+                        laneCount: 1,
+                        quotaDriven: false,
+                    });
+                }
+            } else {
+                const backup = (canonicalOwner + 1) % W;
+                tasks[canonicalOwner].push({
+                    move: candidates[i].move,
+                    weight: 1.0,
+                    canonical: true,
+                    worker: canonicalOwner,
+                    laneIndex: 0,
+                    laneCount: 1,
+                    quotaDriven: false,
+                });
+                if (backup !== canonicalOwner) {
+                    tasks[backup].push({
+                        move: candidates[i].move,
+                        weight: 1.0,
+                        canonical: false,
+                        worker: backup,
+                        laneIndex: 0,
+                        laneCount: 1,
+                        quotaDriven: false,
+                    });
+                }
+            }
+        }
+        return { tasks, ownerByMove, activeWorkers: W, quotaDriven: false };
+    }
+
+    // Cramped / 5x5 regime (M <= W): canonical owner per move + spare workers assigned as disjoint response lanes!
+    const targetWeights = new Float64Array(M);
+    let weightSum = 0;
+    for (let i = 0; i < M; i++) {
+        const w = 0.25 + Math.pow(Math.max(0.05, candidates[i].prior), 1.4);
+        targetWeights[i] = w;
+        weightSum += w;
+    }
+    const scale = W / Math.max(1e-6, weightSum);
+    const remMoveCap = new Float64Array(M);
+    for (let i = 0; i < M; i++) remMoveCap[i] = targetWeights[i] * scale;
+
+    const remWorkerCap = new Float64Array(W).fill(1.0);
+    const sharesByIdx = Array.from({ length: M }, () => []);
+
+    const addShare = (w, cIdx, weight, canonical) => {
+        if (weight <= 1e-4) return;
+        const mv = candidates[cIdx].move;
+        for (let i = 0; i < tasks[w].length; i++) {
+            if (tasks[w][i].move === mv) {
+                tasks[w][i].weight += weight;
+                tasks[w][i].canonical = tasks[w][i].canonical || canonical;
+                return;
+            }
+        }
+        const entry = { move: mv, weight, canonical, worker: w, laneIndex: 0, laneCount: 1 };
+        tasks[w].push(entry);
+        sharesByIdx[cIdx].push(entry);
+    };
+
+    // Pass 1: Give each candidate i (0..M-1) its own dedicated canonical worker i
+    for (let i = 0; i < M; i++) {
+        ownerByMove.set(candidates[i].move, i);
+        const alloc = Math.min(1.0, remMoveCap[i]);
+        addShare(i, i, alloc, true);
+        remMoveCap[i] -= alloc;
+        remWorkerCap[i] -= alloc;
+    }
+
+    // Pass 2: Spare workers (and remaining capacity) become disjoint opponent response lanes on heavy moves
+    for (let w = 0; w < W; w++) {
+        let guard = 0;
+        while (remWorkerCap[w] > 0.02 && guard++ < M + 4) {
+            let bestIdx = -1;
+            let bestDeficit = 0.01;
+            for (let i = 0; i < M; i++) {
+                if (remMoveCap[i] > bestDeficit && ownerByMove.get(candidates[i].move) !== w &&
+                    !tasks[w].some(t => t.move === candidates[i].move)) {
+                    bestDeficit = remMoveCap[i];
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < 0) {
+                for (let i = 0; i < M; i++) {
+                    if (remMoveCap[i] > bestDeficit) {
+                        bestDeficit = remMoveCap[i];
+                        bestIdx = i;
+                    }
+                }
+            }
+            if (bestIdx < 0) break;
+            const give = Math.min(remWorkerCap[w], remMoveCap[bestIdx]);
+            addShare(w, bestIdx, give, false);
+            remMoveCap[bestIdx] -= give;
+            remWorkerCap[w] -= give;
+        }
+    }
+
+    for (let i = 0; i < M; i++) {
+        const shares = sharesByIdx[i];
+        shares.sort((a, b) => (+b.canonical - +a.canonical) || (a.worker - b.worker));
+        for (let l = 0; l < shares.length; l++) {
+            shares[l].laneIndex = l;
+            shares[l].laneCount = shares.length;
+            shares[l].quotaDriven = true;
+        }
+    }
+
+    let activeWorkers = 0;
+    for (let w = 0; w < W; w++) if (tasks[w].length > 0) activeWorkers++;
+    return { tasks, ownerByMove, activeWorkers, quotaDriven: true };
+}
+
+/**
+ * Merges parallel worker MCTS results, tracks response-lane subtree ownership, and selects
+ * the winning move with a SphyxOS-inspired visit-adequacy floor.
+ */
+export function mergeParallelResults(workerResults, size, color, ownerByMove = null) {
+    const byMove = new Map();
+    const responseOwners = new Map(); // rootMove -> Map(oppReplyMove -> workerIdx)
+    let totalIterations = 0;
+    let maxReusedVisits = 0;
+    let activeWorkers = 0;
+    let anyLanePartitioned = false;
+
+    for (let w = 0; w < workerResults.length; w++) {
+        const res = workerResults[w];
+        if (!res) continue;
+        if (res.iterations > 0) activeWorkers++;
+        totalIterations += res.iterations || 0;
+        if ((res.reusedVisits || 0) > maxReusedVisits) maxReusedVisits = res.reusedVisits;
+
+        const kids = res.children;
+        if (!kids) continue;
+        for (let i = 0; i < kids.length; i++) {
+            const ch = kids[i];
+            let m = byMove.get(ch.move);
+            if (!m) {
+                m = { move: ch.move, visits: 0, wins: 0, prior: ch.prior, workersSampled: 0, ownerWorker: w, ownerVisits: 0 };
+                byMove.set(ch.move, m);
+            }
+            if (ch.visits > 0) m.workersSampled++;
+            if (ch.visits > m.ownerVisits) {
+                m.ownerVisits = ch.visits;
+                m.ownerWorker = w;
+            }
+            m.visits += ch.visits;
+            m.wins += ch.wins;
+            if (ch.prior > m.prior) m.prior = ch.prior;
+
+            if (ch.quotaDriven) anyLanePartitioned = true;
+            if (ch.laneCount > 1 && ch.replyMoves && ch.replyMoves.length > 0) {
+                let rMap = responseOwners.get(ch.move);
+                if (!rMap) {
+                    rMap = new Map();
+                    responseOwners.set(ch.move, rMap);
+                }
+                for (let r = 0; r < ch.replyMoves.length; r++) {
+                    rMap.set(ch.replyMoves[r], w);
+                }
+            }
+        }
+    }
+
+    const merged = [...byMove.values()].filter(m => m.visits > 0);
+    const isBlack = color === BLACK;
+    let maxVisits = 0;
+    for (let i = 0; i < merged.length; i++) {
+        if (merged[i].visits > maxVisits) maxVisits = merged[i].visits;
+    }
+    const visitFloor = Math.min(maxVisits, Math.max(32, Math.floor(maxVisits * 0.15)));
+
+    let maxPerWorkerVisits = 0;
+    for (let i = 0; i < merged.length; i++) {
+        const pw = merged[i].visits / Math.max(1, merged[i].workersSampled);
+        if (pw > maxPerWorkerVisits) maxPerWorkerVisits = pw;
+    }
+    const perWorkerFloor = Math.min(maxPerWorkerVisits, Math.max(12, maxPerWorkerVisits * 0.20));
+
+    let best = null;
+    for (let i = 0; i < merged.length; i++) {
+        const m = merged[i];
+        const wr = isBlack ? (m.wins / m.visits) : (1 - m.wins / m.visits);
+        const lcb = wr - 0.20 / Math.sqrt(m.visits + 4);
+        const perWorkerV = m.visits / Math.max(1, m.workersSampled);
+        const adequate = anyLanePartitioned ? (m.visits >= visitFloor) : (perWorkerV >= perWorkerFloor);
+        if (!best) {
+            best = { ...m, wr, lcb, perWorkerV, adequate };
+            continue;
+        }
+        if (adequate !== best.adequate) {
+            if (adequate) best = { ...m, wr, lcb, perWorkerV, adequate };
+            continue;
+        }
+        if (anyLanePartitioned) {
+            // Under fixed lane quotas (M <= W), visits were set by prior weights, so rank by LCB winrate!
+            if (Math.abs(lcb - best.lcb) > 1e-6 ? lcb > best.lcb : m.visits > best.visits) {
+                best = { ...m, wr, lcb, perWorkerV, adequate };
+            }
+        } else {
+            // Rank by per-worker UCT visit concentration (so a secondary move that dominated its 2 workers'
+            // UCT trees competes fairly with a core move), breaking near-ties by total ensemble LCB!
+            if (Math.abs(perWorkerV - best.perWorkerV) > maxPerWorkerVisits * 0.08
+                ? perWorkerV > best.perWorkerV
+                : lcb > best.lcb) {
+                best = { ...m, wr, lcb, perWorkerV, adequate };
+            }
+        }
+    }
+
+    const chosenMove = best ? best.move : -1;
+    const defaultOwner = best ? best.ownerWorker : (ownerByMove ? (ownerByMove.get(chosenMove) ?? 0) : 0);
+    const reuseTag = maxReusedVisits > 0 ? `+${maxReusedVisits}r` : '';
+    const wTag = activeWorkers > 1 ? `${activeWorkers}w:` : '';
+
+    if (!best || chosenMove < 0) {
+        return {
+            type: 'pass',
+            chosenMove: -1,
+            winRate: best ? best.wr : 0.5,
+            iterations: totalIterations,
+            reusedVisits: maxReusedVisits,
+            workers: activeWorkers,
+            defaultOwner,
+            responseOwners: responseOwners.get(-1) ?? null,
+            msg: `MCTS Pass (${wTag}${totalIterations}${reuseTag} sims, wr=${((best?.wr ?? 0.5) * 100).toFixed(1)}%)`
+        };
+    }
+
+    const mx = (chosenMove / size) | 0;
+    const my = chosenMove % size;
+    return {
+        type: 'move',
+        x: mx,
+        y: my,
+        chosenMove,
+        winRate: best.wr,
+        iterations: totalIterations,
+        reusedVisits: maxReusedVisits,
+        workers: activeWorkers,
+        defaultOwner,
+        responseOwners: responseOwners.get(chosenMove) ?? null,
+        msg: `MCTS (${mx},${my}) [${wTag}${totalIterations}${reuseTag} sims, v=${best.visits}, wr=${(best.wr * 100).toFixed(1)}%]`
+    };
+}
+
+/**
+ * Finds the best SnakeEyes cheat target: an enemy chain with exactly 2 liberties and >= minKilled stones.
+ * Fixed version: scans full board (0..size-1, not 0..size-2), supports playing as Black or White,
+ * and skips dead enemy stones already inside our controlled territory.
+ */
+export function findSnakeEyesTarget(boardStrings, minKilled = 5, myColor = BLACK, controlledGrid = null) {
     const board = GoBoard.fromStrings(boardStrings);
     const size = board.size;
     const cells = board.cells;
     const nbr = board.nbr;
+    const oppColor = 3 - myColor;
+    const myChar = myColor === BLACK ? 'X' : 'O';
     const visited = new Uint8Array(board.n2);
     let best = null;
     let bestSize = minKilled - 1;
 
     for (let p = 0; p < board.n2; p++) {
-        if (visited[p] || cells[p] !== WHITE) continue;
+        if (visited[p] || cells[p] !== oppColor) continue;
+        const sx = (p / size) | 0, sy = p % size;
+        if (controlledGrid && controlledGrid[sx]?.[sy] === myChar) continue;
         // Flood-fill enemy chain and collect its distinct liberties
         const stack = [p];
         visited[p] = 1;
@@ -1666,7 +2622,7 @@ export function findSnakeEyesTarget(boardStrings, minKilled = 5) {
             for (let i = 0; i < ns.length; i++) {
                 const np = ns[i];
                 const nc = cells[np];
-                if (nc === WHITE && !visited[np]) {
+                if (nc === oppColor && !visited[np]) {
                     visited[np] = 1;
                     stack.push(np);
                 } else if (nc === EMPTY) {
