@@ -106,7 +106,7 @@ export async function main(ns) {
 const nsData = (ns, command, file, args = []) => getNsDataThroughFile_Custom(ns, getFnRunViaNsExec(ns, "home"), command, file, args);
 const log = (ns, message, ...rest) => {
   logToTail(ns, message, ...rest);
-  ns.writePort(options["event-port"], message);
+  ns.port.write(options["event-port"], message);
   return message;
 };
 const info = (ns, message) => log(ns, `INFO: ${message}`);
@@ -149,7 +149,7 @@ const ensureDarkscape = async (ns, hasSingularity) => {
 };
 
 const drainReports = (ns, state) => {
-  for (let raw = ns.readPort(options["report-port"]); raw !== NO_DATA; raw = ns.readPort(options["report-port"])) {
+  for (let raw = ns.port.read(options["report-port"]); raw !== NO_DATA; raw = ns.port.read(options["report-port"])) {
     const message = parseJson(raw);
     if (message.type === "pw" && typeof message.password === "string") {
       const previous = state.passwords[message.host];
@@ -223,8 +223,8 @@ const plan = async (ns, state, hasSingularity) => {
     : { plan: null, reason: "" };
   control.migrate = migration.plan;
   control.storm = storm.plan;
-  ns.clearPort(options["control-port"]);
-  ns.writePort(options["control-port"], JSON.stringify(control));
+  ns.port.clear(options["control-port"]);
+  ns.port.write(options["control-port"], JSON.stringify(control));
   logChanged(ns, state, "stasis", describeStasisPlan(state, control, linked, limit, neededRam, lab));
   logChanged(ns, state, "migrate", migration.reason);
   logChanged(ns, state, "storm", storm.reason);

@@ -13,7 +13,7 @@ const MAX_MESSAGES = 8;
 /** Helper side: run work(args) and report its result to the panel. Return a string (message) or {key, data}. */
 export async function guiHelper(ns, label, work) {
     const [replyPort, ...args] = ns.args;
-    const post = payload => ns.writePort(Number(replyPort), JSON.stringify({ pid: ns.pid, ...payload }));
+    const post = payload => ns.port.write(Number(replyPort), JSON.stringify({ pid: ns.pid, ...payload }));
     try {
         const result = await work(args);
         if (result && typeof result === "object" && "key" in result) post({ kind: "data", key: result.key, data: result.data });
@@ -30,7 +30,7 @@ export async function guiHelper(ns, label, work) {
 export async function guiPanel(ns, cfg) {
     ns.disableLog("ALL");
     ns.write(cfg.ownerFile, String(ns.pid), "w"); // A newer instance overwrites this and the old one exits
-    ns.clearPort(cfg.port);
+    ns.port.clear(cfg.port);
     const store = {
         alive: true, data: {}, ramOf: {}, theme: ns.ui.getTheme(), messages: [], queue: [], busy: null, tab: null,
         listeners: new Set(), nextRefresh: {},
@@ -56,7 +56,7 @@ export async function guiPanel(ns, cfg) {
     while (true) {
         if (ns.read(cfg.ownerFile) !== String(ns.pid)) return store.note("Replaced by a newer instance");
         let changed = false;
-        for (let raw = ns.readPort(cfg.port); raw !== NO_DATA; raw = ns.readPort(cfg.port)) {
+        for (let raw = ns.port.read(cfg.port); raw !== NO_DATA; raw = ns.port.read(cfg.port)) {
             let msg;
             try { msg = JSON.parse(raw); } catch { continue; }
             if (msg.kind === "data") {

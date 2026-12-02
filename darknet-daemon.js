@@ -52,7 +52,7 @@ export async function main(ns) {
   const saved = parseKnown(ns.read(options["state-file"]));
   const state = newState(saved.passwords ?? {});
   await stopPreviousRun(ns);
-  ns.clearPort(options["event-port"]); // drop events from a previous run
+  ns.port.clear(options["event-port"]); // drop events from a previous run
   refreshBuild(ns, state);
   info(ns, `Started on home, ${Object.keys(state.known).length} known passwords (${options["state-file"]}), build ${state.build}. ` +
     `Cracking ${DARKWEB} and starting ${WORM} on it. Coordinator lines show here as [coordinator].`);
@@ -108,7 +108,7 @@ const readyToHandOff = (ns, state) => {
 
 /** Prints events from the coordinator's event port (toasts already shown). */
 const relayCoordinatorEvents = (ns) => {
-  for (let raw = ns.readPort(options["event-port"]); raw !== "NULL PORT DATA"; raw = ns.readPort(options["event-port"])) {
+  for (let raw = ns.port.read(options["event-port"]); raw !== "NULL PORT DATA"; raw = ns.port.read(options["event-port"])) {
     log(ns, `[coordinator] ${raw}`);
   }
 };

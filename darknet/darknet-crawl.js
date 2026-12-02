@@ -160,7 +160,7 @@ export const report = (ns, state, host, neighbours) => {
   for (const [hostname, password] of Object.entries(state.known)) {
     if (state.reported.get(hostname) !== password) {
       const via = passwordSources.get(hostname) ?? "already known to this instance";
-      ns.writePort(options["report-port"], JSON.stringify({ type: "pw", host: hostname, password, from: host, via }));
+      ns.port.write(options["report-port"], JSON.stringify({ type: "pw", host: hostname, password, from: host, via }));
       state.reported.set(hostname, password);
     }
   }
@@ -182,7 +182,7 @@ export const report = (ns, state, host, neighbours) => {
     stormSeed: host !== "home" && ns.fileExists("STORM_SEED.exe", host),
     contracts: ns.ls(host, ".cct"),
   };
-  ns.writePort(options["report-port"], JSON.stringify(node));
+  ns.port.write(options["report-port"], JSON.stringify(node));
   detail(ns, `Reported ${host} (depth ${node.depth}, ${neighbours.length} neighbours) to the coordinator.`);
 };
 export const visitNeighbour = async (ns, state, hostname) => {
