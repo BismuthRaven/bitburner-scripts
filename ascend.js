@@ -205,10 +205,12 @@ export async function main(ns) {
         const resetScript = options['on-reset-script'] ??
             // Default script (if none is specified) is stanek.js if we have it (which in turn will spawn daemon.js when done)
             (purchasedAugmentations.includes(`Stanek's Gift - Genesis`) ? getFilePath('stanek.js') : getFilePath('daemon.js'));
+        // Leading '/' required: runCommand runs from /Temp/, and Singularity resolves relative cbScript paths against the caller's directory
+        const cbScript = resetScript ? '/' + resetScript.replace(/^\/+/, '') : resetScript;
         if (noAugsToInstall)
-            await runCommand(ns, `ns.singularity.softReset(ns.args[0])`, null, [resetScript]);
+            await runCommand(ns, `ns.singularity.softReset(ns.args[0])`, null, [cbScript]);
         else
-            await runCommand(ns, `ns.singularity.installAugmentations(ns.args[0])`, null, [resetScript]);
+            await runCommand(ns, `ns.singularity.installAugmentations(ns.args[0])`, null, [cbScript]);
     } else
         log(ns, `SUCCESS: Ready to ascend. In the future, you can run with --reset (or --install-augmentations) ` +
             `to actually perform the reset automatically.`, true, 'success');

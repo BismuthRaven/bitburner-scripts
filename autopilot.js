@@ -130,6 +130,7 @@ export async function main(ns) {
     // Replacements for player properties deprecated since 2.3.0
     function getTimeInAug() { return Date.now() - resetInfo.lastAugReset; }
     function getTimeInBitnode() { return Date.now() - resetInfo.lastNodeReset; }
+    function isFreshBitNode() { return Math.abs(resetInfo.lastNodeReset - resetInfo.lastAugReset) < 1000; }
 
     /** @param {NS} ns **/
     async function main_start(ns) {
@@ -481,11 +482,13 @@ export async function main(ns) {
         if (pid) await waitForProcessToComplete(ns, pid);
 
         // Use the new special singularity function to automate entering a new BN
+        // Leading '/' required: runCommand runs from /Temp/, and Singularity resolves relative cbScript paths against the caller's directory
+        const cbScript = '/' + ns.getScriptName().replace(/^\/+/, '');
         pid = await runCommand(ns, `ns.singularity.destroyW0r1dD43m0n(ns.args[0], ns.args[1]` +
             `, { sourceFileOverrides: new Map() }` + // Work around a long-standing bug on bitburner-official.github.io TODO: Remove when no longer needed
-            `)`, '/Temp/singularity-destroyW0r1dD43m0n.js', [nextBn, ns.getScriptName()]);
+            `)`, '/Temp/singularity-destroyW0r1dD43m0n.js', [nextBn, cbScript]);
         if (pid) {
-            log(ns, `SUCCESS: Initiated process ${pid} to execute 'singularity.destroyW0r1dD43m0n' with args: [${nextBn}, ${ns.getScriptName()}]`, true, 'success')
+            log(ns, `SUCCESS: Initiated process ${pid} to execute 'singularity.destroyW0r1dD43m0n' with args: [${nextBn}, ${cbScript}]`, true, 'success')
             await waitForProcessToComplete(ns, pid);
             log(ns, `WARNING: Process is done running, why am I still here? Sleeping 10 seconds...`, true, 'error')
             await ns.sleep(10000);
@@ -741,8 +744,9 @@ export async function main(ns) {
         }
 
         // Launch work-for-factions if it isn't already running (rules for maybe killing unproductive instances are above)
-        // Note: We delay launching our own 'work-for-factions.js' until daemon has warmed up, so we don't steal it's "kickstartHackXp" study focus
-        if ((4 in unlockedSFs) && !findScript('work-for-factions.js') && Date.now() - daemonStartTime > 30000 && isModuleEnabled(ns, 'work-for-factions')) {
+        // Note: On a fresh BN when daemon.js kickstarts hack XP via university study, wait 30s so we don't steal its study focus
+        const waitForDaemonStudy = isFreshBitNode() && player.skills.hacking < 500 && isModuleEnabled(ns, 'study');
+        if ((4 in unlockedSFs) && !findScript('work-for-factions.js') && (!waitForDaemonStudy || Date.now() - daemonStartTime > 30000) && isModuleEnabled(ns, 'work-for-factions')) {
             // If we're trying to rush gangs, run in such a way that we will spend most of our time doing crime, reducing Karma (also okay early income)
             // NOTE: Default work-for-factions behaviour is to spend hashes on coding contracts, which suits us fine
             launchScriptHelper(ns, 'work-for-factions.js', rushGang ? rushGangsArgs : workForFactionsArgs);
@@ -889,12 +893,11 @@ export async function main(ns) {
         await launchOffloadHelper(ns, 'corps/corp.js', corpArgs);
     }
 
-    /** Runs darknet-daemon.js after the casino step, only when needed: the coordinator is gone, or darkweb (the darknet's
-     * entry node) lacks a worm of the current build. stampBuild hashes the darknet scripts here, so git-pulls are seen without the daemon.
+    /** Runs darknet-daemon.js when needed: the coordinator is gone, or darkweb (the darknet's entry node) lacks a worm of
+     * the current build. stampBuild hashes the darknet scripts here, so git-pulls are seen without the daemon.
+     * Starts immediately on reset/ascension for early darknet income (and re-bootstraps automatically if casino.js later kills scripts).
      * @param {NS} ns */
     async function maybeRunDarknet(ns) {
-        if (!ranCasino && !options['disable-casino'])
-            return log_once(ns, `INFO: Waiting for the casino decision before starting darknet-daemon.js (casino.js kills all scripts).`);
         if (lastDarknetCheck > Date.now() - options['interval-check-scripts']) return;
         lastDarknetCheck = Date.now();
         const dn = await getNsDataThroughFile(ns, `(() => {
@@ -1054,7 +1057,7 @@ export async function main(ns) {
         playerInstalledAugCount = facman.installed_count; // Augmentations bought *and installed* by the player (used for Daedalus requirement)
 
         // If we're in BN9 (where hacknet is most important) and we're still on our first reset (where we have an upgraded hacknet node), resist installing
-        const inFirstBn9Aug = resetInfo.currentNode == 9 && Math.abs(resetInfo.lastNodeReset - resetInfo.lastAugReset) < 1000;
+        const inFirstBn9Aug = resetInfo.currentNode == 9 && isFreshBitNode();
 
         // Reduce the augmentations required to reset over time, except in cetain situations. This is because in most situations,
         // pefoming an ascention in a slow-going BN will let us lock in bonuses that will speed up overall pogression.

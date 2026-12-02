@@ -438,9 +438,10 @@ export async function main(ns) {
         await buildToolkit(ns, [...asynchronousHelpers, ...periodicScripts, ...hackTools]); // build toolkit
         await buildServerList(ns, false); // create the exhaustive server list
 
-        // If we ascended less than 10 minutes ago, start with some study and/or XP cycles to quickly restore hack XP
+        // On a fresh BitNode (first 10 minutes before any ascension), start with study and/or XP cycles to kickstart hack XP
         const timeSinceLastAug = Date.now() - resetInfo.lastAugReset;
-        const shouldKickstartHackXp = (playerHackSkill() < 500 && timeSinceLastAug < 600000 && reqRam(16)); // RamReq ensures we don't attempt this in BN1.1
+        const isFreshBitNode = Math.abs(resetInfo.lastNodeReset - resetInfo.lastAugReset) < 1000;
+        const shouldKickstartHackXp = (isFreshBitNode && playerHackSkill() < 500 && timeSinceLastAug < 600000 && reqRam(16)); // RamReq ensures we don't attempt this in BN1.1
         studying = shouldKickstartHackXp ? true : false; // Flag will be used to prevent focus-stealing scripts from running until we're done studying.
 
         // Immediately crack all servers we can to maximize RAM available on the first loop
