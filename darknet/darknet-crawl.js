@@ -298,7 +298,7 @@ export const serverSolver = async (ns, hostname, state) => {
     if (error instanceof Solved) {
       state.progress.delete(hostname);
       remember(state.known, hostname, error.password, `cracked as a ${details.modelId} server in ${took()}`);
-      toast(ns, "success", `DN: Rooted: ${hostname}.`, `Rooted ${hostname} (${details.modelId}, depth ${details.depth}) in ${took()}.`);
+      log(ns, `SUCCESS: Rooted ${hostname} (${details.modelId}, depth ${details.depth}) in ${took()}.`);
       return true;
     }
     if (error instanceof Cannot) {

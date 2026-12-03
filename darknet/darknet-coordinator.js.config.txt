@@ -13,5 +13,6 @@
   "verbose": false,
   "unleash-storm-seed": true,
   "storm-min-coverage": 0.9,
-  "storm-settle-ms": 20000
+  "storm-settle-ms": 20000,
+  "sell-loot-stocks": true
 }

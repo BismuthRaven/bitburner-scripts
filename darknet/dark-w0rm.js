@@ -85,11 +85,12 @@ const fitLoot = (loot, maxLength = 20) => {
   return used < items.length ? `${shown} +${items.length - used}` : shown;
 };
 /** Short summaries of the game's cache messages (v3.0.x openCache returns only {success, message, karmaLoss}). */
+const STOCK_CACHE_MESSAGE = /containing (\d+) shares of (\S+?)!/;
 const CACHE_MESSAGES = [
   [/with the augmentation (.+)!/, (m) => m[1]],
   [/cache with (\S+?)\.?$/, (m) => m[1]], // "...a cache with $1.234m."
   [/the program (\S+?)\.exe/i, (m) => m[1]],
-  [/containing (\d+) shares of (\S+?)!/, (m) => `${m[1]} ${m[2]}`],
+  [STOCK_CACHE_MESSAGE, (m) => `${m[1]} ${m[2]}`],
   [/WSE Account/, () => "WSE"],
   [/TIX API/, () => "TIX"],
   [/4S Data/, () => "4S data"],
@@ -97,6 +98,14 @@ const CACHE_MESSAGES = [
   [/data file cache/, () => "notes"],
   [/coding contracts/, () => "contracts"],
 ];
+/** Extracts { symbol, shares } from a cache result (structured fields or v3.0.x message fallback), or null. */
+export const extractLootStock = (result) => {
+  if (result?.stockSymbol && result?.stockShares > 0) {
+    return { symbol: String(result.stockSymbol), shares: Number(result.stockShares) };
+  }
+  const match = String(result?.message ?? "").match(STOCK_CACHE_MESSAGE);
+  return match ? { symbol: match[2], shares: Number(match[1]) } : null;
+};
 const summarizeCacheMessage = (message = "") => {
   for (const [pattern, short] of CACHE_MESSAGES) {
     const match = message.match(pattern);
@@ -202,7 +211,7 @@ const maintainLocalServer = (ns, state, host) => {
     logChanged(ns, state, "worker", `INFO: No room for ${worker} on ${host} yet (needs ${formatRam(workerRam)}).`);
   }
 };
-/** Toasts rewards the cache worker left in LOOT_FILE, then empties it. */
+/** Toasts rewards the cache worker left in LOOT_FILE, forwards any looted stock shares to the coordinator for immediate sale, then empties it. */
 const reportLoot = (ns, host) => {
   const raw = ns.read(LOOT_FILE);
   if (!raw) {
@@ -215,6 +224,10 @@ const reportLoot = (ns, host) => {
       const loot = describeCache(result);
       toast(ns, "success", `DN: LOOT: ${fitLoot(loot)}: [${host}]`,
         `DN loot: cache ${result.file ?? ""} on ${host}: ${describeCacheFull(result)}.`, true);
+      const stock = extractLootStock(result);
+      if (stock) {
+        ns.port.write(options["report-port"], JSON.stringify({ type: "loot-stock", host, ...stock }));
+      }
     } else {
       toast(ns, "warning", `DN: Cache failed: ${host}.`, `Couldn't open cache ${result.file ?? ""} on ${host}: ${result.message}`);
     }

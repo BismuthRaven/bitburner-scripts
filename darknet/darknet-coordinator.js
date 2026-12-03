@@ -3,13 +3,14 @@
  * links (lab gateway first, then deepest servers) and backdoors, relaunches dark-w0rm.js on linked/backdoored servers.
  * Settings: argsSchema, darknet/darknet-coordinator.js.config.txt or command line; shared ones arrive as args from darknet-daemon.js.
  */
-import { getConfiguration, getFnRunViaNsExec, getNsDataThroughFile_Custom, log as logToTail, formatRam } from "../helpers.js";
+import { getConfiguration, getFnRunViaNsExec, getNsDataThroughFile_Custom, log as logToTail, formatMoney, formatRam } from "../helpers.js";
 import { isTerminalInUse } from "../helpers-gui.js";
 import { BACKDOOR_WORKER, KNOWN_FILE, WORM, RELAUNCH_WORKER, STASIS_WORKER, samePath } from "./darknet-paths.js";
 
 const CRAWLER = WORM;
 const CONTRACTOR = "/Tasks/contractor.js";
 const CONTRACTOR_PEAK_RAM = 14.2; // contractor.js briefly needs a 6.6 GB temp script, then the 11.6 GB solver (daemon.js uses the same minRamReq)
+const SELL_LOOT_STOCK_RAM = 6.2; // temp script RAM: 1.6 base + 0.05 hasTixApiAccess + 2 getSaleGain + 2.5 sellStock = 6.15 GB
 const DARKSCAPE = "DarkscapeNavigator.exe";
 const TOR_BUYER = "/Tasks/tor-manager.js";
 const PROGRAM_BUYER = "/Tasks/program-manager.js";
@@ -41,6 +42,7 @@ const argsSchema = [
   ["unleash-storm-seed", true], // trigger STORM_SEED.exe once reachable net is covered and looted to refresh caches/XP
   ["storm-min-coverage", 0.90], // fraction of discovered non-lab servers reporting before unleashing a storm
   ["storm-settle-ms", 20000], // how long coverage/loot checks must hold steady before unleashing
+  ["sell-loot-stocks", true], // immediately sell long shares looted from darknet caches so they don't mix with shorts/stock manipulation
   ["verbose", false], // also log every password learned and relaunch check
 ];
 // Defaults until main() loads the config (also used when tests call the planners directly)
@@ -63,6 +65,7 @@ export async function main(ns) {
   const state = {
     passwords: saved.passwords ?? {},
     nodes: saved.nodes ?? {},
+    pendingStockSales: saved.pendingStockSales ?? {}, // symbol -> looted share count waiting for TIX API / home RAM to sell
     backdoorRetryAt: {},
     relaunchRetryAt: {},
     lastPlan: 0,
@@ -88,6 +91,9 @@ export async function main(ns) {
 
   while (true) {
     drainReports(ns, state);
+    if (options["sell-loot-stocks"] && Object.keys(state.pendingStockSales).length > 0) {
+      await flushPendingStockSales(ns, state);
+    }
     if (Date.now() - state.lastPlan >= options["plan-ms"]) {
       state.lastPlan = Date.now();
       try {
@@ -95,7 +101,11 @@ export async function main(ns) {
       } catch (error) {
         toast(ns, "warning", "DN: Planning failed.", `Planning failed: ${error}`);
       }
-      ns.write(options["state-file"], JSON.stringify({ passwords: state.passwords, nodes: state.nodes }), "w");
+      ns.write(options["state-file"], JSON.stringify({
+        passwords: state.passwords,
+        nodes: state.nodes,
+        pendingStockSales: state.pendingStockSales,
+      }), "w");
     }
     await ns.sleep(1000);
   }
@@ -188,6 +198,8 @@ const drainReports = (ns, state) => {
         state.nodes[message.host].stormSeed = false;
       }
       log(ns, `SUCCESS: Webstorm unleashed from ${message.host}: ${message.message}`);
+    } else if (message.type === "loot-stock" && typeof message.symbol === "string" && Number(message.shares) > 0) {
+      queueLootStockSale(state.pendingStockSales, message.symbol, Number(message.shares));
     }
   }
   const hosts = Object.keys(state.passwords);
@@ -414,6 +426,71 @@ export const planStormSeed = (state, linked, lab, labCleared, now) => {
     plan: { host: holder.host },
     reason: `INFO: Ordering ${holder.host} to unleash STORM_SEED.exe (${(coverage * 100).toFixed(0)}% coverage, all caches/RAM-blocks/contracts cleared): refreshing the darknet for new loot and XP.`,
   };
+};
+
+/** Accumulates looted long shares by symbol until TIX API and home RAM allow selling them. */
+export const queueLootStockSale = (pendingStockSales, symbol, shares) => {
+  if (typeof symbol === "string" && symbol && shares > 0) {
+    pendingStockSales[symbol] = (pendingStockSales[symbol] ?? 0) + shares;
+  }
+  return pendingStockSales;
+};
+
+/** Sells queued darknet-cache stock shares on home via a short-lived temp script (keeps 4.55 GB of ns.stock RAM out of the coordinator). */
+const flushPendingStockSales = async (ns, state) => {
+  const entries = Object.entries(state.pendingStockSales).filter(([, shares]) => shares > 0);
+  if (entries.length === 0) {
+    state.pendingStockSales = {};
+    return;
+  }
+  if (ns.getServerMaxRam("home") - ns.getServerUsedRam("home") < SELL_LOOT_STOCK_RAM) {
+    return;
+  }
+  let res;
+  try {
+    res = await getNsDataThroughFile_Custom(
+      ns,
+      getFnRunViaNsExec(ns, "home"),
+      `(() => {
+        if (!ns.stock.hasTixApiAccess()) return { hasTix: false, sold: [], skipped: [] };
+        const sold = [], skipped = [];
+        for (const [sym, shares] of JSON.parse(ns.args[0])) {
+          const gain = ns.stock.getSaleGain(sym, shares, "L");
+          if (gain <= 0) { skipped.push({ sym, shares, gain }); continue; }
+          const price = ns.stock.sellStock(sym, shares);
+          if (price > 0) sold.push({ sym, shares, price, gain });
+          else skipped.push({ sym, shares, gain: 0 });
+        }
+        return { hasTix: true, sold, skipped };
+      })()`,
+      "/Temp/darknet-sell-loot-stocks.txt",
+      [JSON.stringify(entries)],
+      false,
+      1,
+      50,
+      true,
+    );
+  } catch {
+    return; // retry next loop if home RAM briefly filled up
+  }
+  if (!res?.hasTix) {
+    const waiting = entries.map(([sym, shares]) => `${shares.toLocaleString()} ${sym}`).join(", ");
+    logChanged(ns, state, "loot-stock", `INFO: Holding looted darknet shares (${waiting}) until TIX API access is available to sell them.`);
+    return;
+  }
+  state.pendingStockSales = {};
+  logChanged(ns, state, "loot-stock", "");
+  if (res.sold.length > 0) {
+    const totalGain = res.sold.reduce((sum, item) => sum + item.gain, 0);
+    const details = res.sold.map((item) => `${item.shares.toLocaleString()} ${item.sym} (${formatMoney(item.gain)})`).join(", ");
+    toast(ns, "success", `DN: Sold loot stocks: ${formatMoney(totalGain)}`,
+      `Sold darknet loot shares immediately for ${formatMoney(totalGain)} net: ${details}.`);
+  }
+  for (const item of res.skipped) {
+    if (item.gain < 0) {
+      info(ns, `Skipped selling ${item.shares.toLocaleString()} looted ${item.sym} shares: sale proceeds after $100k commission would be ${formatMoney(item.gain)}.`);
+    }
+  }
 };
 
 /** ns.scan misses darknet servers, so contractor.js gets the contract hosts as args. */
