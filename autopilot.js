@@ -832,20 +832,19 @@ export async function main(ns) {
         if (player.city != "Aevum" && player.money < 300000)
             return log_once(ns, `INFO: Waiting until we have ${formatMoney(300000)} to travel to Aevum and run casino.js`);
 
-        // Run casino.js (and expect this script to get killed in the process)
-        // Make sure "work-for-factions.js" is dead first, lest it steal focus and break the casino script before it has a chance to kill all scripts.
-        await killScript(ns, 'work-for-factions.js');
-        await killScript(ns, 'daemon.js'); // We also have to kill daemon which can make us study.
-        // Kill any action, in case we are studying or working out, as it might steal focus or funds before we can bet it at the casino.
-        if (4 in unlockedSFs) // No big deal if we can't, casino.js has logic to find the stop button and click it.
+        // Run casino.js (coin-flip exploit: no save/reload, no need to kill scripts or exit autopilot)
+        // Stop any active focus work briefly so the casino UI isn't obscured while learning the 1024-step sequence
+        if (4 in unlockedSFs) // No big deal if we can't, casino.js also clicks the unfocus button if needed
             _ = await getNsDataThroughFile(ns, `ns.singularity.stopAction()`);
 
-        const pid = launchScriptHelper(ns, 'casino.js', ['--kill-all-scripts', true, '--on-completion-script', ns.getScriptName()]);
+        const pid = launchScriptHelper(ns, 'casino.js');
         if (pid) {
             await waitForProcessToComplete(ns, pid);
-            await ns.sleep(10000); // Give time for this script to be killed if the game is being restarted by casino.js
-            // Otherwise, something went wrong
-            log(ns, `ERROR: Something went wrong. casino.js was run, but we haven't been killed. It must have run into a problem...`)
+            const updatedSources = await getNsDataThroughFile(ns, 'ns.getMoneySources()');
+            if ((updatedSources?.sinceInstall?.casino ?? 0) >= 1e10)
+                ranCasino = true;
+            else
+                log(ns, `WARNING: casino.js exited without reaching $10b (${formatMoney(updatedSources?.sinceInstall?.casino ?? 0)}). Will retry later...`, false, 'warning');
         }
     }
 

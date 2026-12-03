@@ -39,7 +39,7 @@ export const OG_SCRIPTS = [
     ["hacknet-upgrade-manager.js", ["--max-payoff-time", "1h"], "One-shot: buy hacknet upgrades that pay off within 1h"],
     ["host-manager.js", [], "One-shot: buy/upgrade the best purchased server you can afford"],
     ["stockmaster.js", [], "Stock trader (needs WSE account + TIX API)"],
-    ["casino.js", [], "Blackjack bot to win $10b (travel to Aevum first, needs $200k)"],
+    ["casino.js", [], "Coin-flip bot to win $10b (no reload; needs $200k to travel to Aevum)"],
     ["go.js", [], "Plays IPvGO for bonuses"],
     ["spend-hacknet-hashes.js", [], "Spend hacknet hashes (BN9 / SF9)"],
     ["sleeve.js", [], "Sleeve manager (SF10)"],
