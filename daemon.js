@@ -1835,7 +1835,6 @@ export async function main(ns) {
         let jobHosts = serversByMaxRam.filter(s => s.totalRam() > 128); // Get the set of servers that can be reasonably expected to host decent-sized jobs
         if (jobHosts.length == 0) // Lower our standards if we're early-game and nothing qualifies
             jobHosts = serversByMaxRam.filter(s => s.totalRam() >= 16);
-        if (verbose) log(ns, `INFO: Potential Exp Job Hosts (${jobHosts.length}): ` + jobHosts.map(s => ` ${s.name}: ${s.totalRam()}`));
         let homeRam = homeServer.totalRam(); // If total home ram is large enough, the XP contributed by additional targets is insignificant compared to the risk of increased lag/latency.
         // Determine which servers to target for XP
         numTargets = Math.min(maxTargets, Math.floor(jobHosts.filter(s => s.totalRam() > 0.01 * homeRam).length)); // Limit targets (too many creates lag which worsens performance, and need a dedicated server for each)
@@ -1847,9 +1846,13 @@ export async function main(ns) {
                 .filter(t => !targetsByExp.includes(t)) // Only take targets not already in the target list
                 .slice(0, numTargets - targetsByExp.length)));// Only take as many as we have are willing to target right now, allowing for the future target priority order to change
             // Immediately map any new targets to the next largest available host.
+            const assignedHostNames = new Set(Object.values(jobHostMappings).filter(Boolean).map(h => h.name));
             for (let target of targetsByExp)
-                if (!(target.name in jobHostMappings))
-                    jobHostMappings[target.name] = jobHosts.filter(h => !(h.name in Object.values(jobHostMappings)))[0];
+                if (!(target.name in jobHostMappings)) {
+                    const nextHost = jobHosts.find(h => !assignedHostNames.has(h.name));
+                    jobHostMappings[target.name] = nextHost;
+                    if (nextHost) assignedHostNames.add(nextHost.name);
+                }
             if (verbose) {
                 log(ns, `INFO: Hack XP targetting order: ${targetsByExp.map(h => `${h.name} (${formatNumber(h.getExpPerSecond())})`).join(',')}`);
                 log(ns, `INFO: Hack XP host (RAM) order: ${jobHosts.map(h => `${h.name} (${formatRam(h.totalRam())})`).join(',')}`);
@@ -1864,6 +1867,7 @@ export async function main(ns) {
             }
         }
         const etas = [];
+        let scheduledAny = false;
         const totalServerRam = jobHosts.reduce((total, s) => total + s.totalRam(), 0);
         if (totalServerRam > lastCycleTotalRam) { // If we've aqcuired more ram, remove restrictions and discover the new best balance
             singleServerLimit = 0;
@@ -1876,15 +1880,20 @@ export async function main(ns) {
             // By defaults we match the host with the highest ram to the target with the largest exp-potential
             // but in looping-mode, targets are "locked" to a host once started.
             let selectedTarget = targetsByExp[i];
-            let selectedHost = loopingMode ? jobHostMappings[i] : jobHosts[i];
+            let selectedHost = loopingMode ? jobHostMappings[selectedTarget.name] : jobHosts[i];
             // If we aren't already configured for singleServerMode, switch to single-server mode if running out of hosts with high ram
             singleServerMode = singleServerMode || (i >= (jobHosts.length - 1 - singleServerLimit) || jobHosts[i + 1].totalRam() < 1000);
             // We can disable singleServerMode if this is the last target, since we don't need to reserve room for other targets
             if (i == numTargets - 1) singleServerMode = false;
+            const prevEta = nextXpCycleEnd[selectedTarget.name];
             etas.push(lastSchedulingResult = (await scheduleHackExpCycle(ns, selectedTarget, fractionOfFreeRamToConsume, verbose, tryAdvanceMode, selectedHost, singleServerMode)) || Number.MAX_SAFE_INTEGER);
+            if (nextXpCycleEnd[selectedTarget.name] !== prevEta) scheduledAny = true;
             if (lastSchedulingResult == Number.MAX_SAFE_INTEGER) break; // Stop scheduling targets if the last attempt failed
         }
-        if (verbose) log(ns, `INFO: farmHackXp has processed ${numTargets} targets.`);
+        if (verbose && scheduledAny) {
+            log(ns, `INFO: Potential Exp Job Hosts (${jobHosts.length}): ` + jobHosts.map(s => ` ${s.name}: ${s.totalRam()}`));
+            log(ns, `INFO: farmHackXp has processed ${numTargets} targets.`);
+        }
         // Wait for all job scheduling threads to return, and sleep for the smallest cycle time remaining
         return Math.max(0, Math.min(...etas));
     }
@@ -1907,6 +1916,7 @@ export async function main(ns) {
 
     let farmXpReentryLock = []; // A dictionary of server names and whether we're currently scheduling / polling for its cycle to end
     let nextXpCycleEnd = []; // A dictionary of server names and when their next XP farming cycle is expected to end
+    let lastXpOverdueWarn = {}; // Per-server timestamp to rate-limit overdue FarmXP warnings
     let loopsHackThreadsByServer = {}, loopsByServer_Grow = {}, loopsByServer_Weaken = {}; // Tracks active looping scripts
     /** @param {NS} ns
      * @param {Server} server - The server that will be targetted
@@ -1923,6 +1933,9 @@ export async function main(ns) {
         const [logPrefix, toastLevel] = options['silent-misfires'] ? ['INFO:', undefined] : ['WARNING:', 'warning'];
         try {
             farmXpReentryLock[server.name] = true;
+            // In advanced XP mode, server must be at min security before starting hack() cycles; otherwise hack() hardens security further and stalls recovery
+            if (advancedMode && !(loopingMode && (loopsHackThreadsByServer[server.name] ?? 0) > 0) && server.getSecurity() > server.getMinSecurity())
+                advancedMode = false;
             let expTool; // The tool we will use to farm XP (can be hack, grow, or weaken depending on the situation)
             let expTime; // The time this tool will take to run
             if (advancedMode) { // We get the most XP by using max possible hack threads while keeping money just above 0 (so that we get full hack() exp)
@@ -1941,11 +1954,16 @@ export async function main(ns) {
             //log(ns, `loopingMode: ${loopingMode} loopRunning: ${loopRunning} for ${server.name} (loop threads: ${loopsHackThreadsByServer[server.name]})`);
             if (!loopRunning) {
                 if (await server.isXpFarming()) {
-                    if (verbose && activeCycleTimeLeft < -50) // Warn about big misfires (sign of lag)
+                    const nowWarn = Date.now();
+                    if (verbose && activeCycleTimeLeft < -50 && nowWarn - (lastXpOverdueWarn[server.name] ?? 0) > 10000) {
+                        lastXpOverdueWarn[server.name] = nowWarn;
                         log(ns, `${logPrefix} ${server.name} FarmXP process is ` + (eta ? `more than ${formatDuration(-activeCycleTimeLeft)} overdue...` :
                             `still in progress from a prior run. ETA unknown, assuming '${expTool.name}' time: ${formatDuration(expTime)}`));
-                    return eta ? (activeCycleTimeLeft > 0 ? activeCycleTimeLeft : 10 /* If we're overdue, sleep only 10 ms before checking again */) : expTime /* Have no ETA, sleep for expTime */;
+                    }
+                    // If slightly overdue (< 1s), poll frequently; if stuck waiting on a longer recovery script, back off to avoid busy-spinning
+                    return eta ? (activeCycleTimeLeft > 0 ? activeCycleTimeLeft : (activeCycleTimeLeft > -1000 ? 50 : 250)) : expTime;
                 }
+                delete lastXpOverdueWarn[server.name];
                 threads = Math.floor(((allocatedServer == null ? expTool.getMaxThreads() : allocatedServer.ramAvailable() / expTool.cost) * percentOfFreeRamToConsume).toPrecision(14));
                 if (threads == 0)
                     return log(ns, `${logPrefix} Cannot farm XP from ${server.name}, threads == 0 for ${getStrAllocatedServer()}`, false, toastLevel);
@@ -1988,7 +2006,6 @@ export async function main(ns) {
             let now = Date.now();
             let scheduleTime = now + queueDelay;
             let msToCycleEnd = queueDelay + (loopingMode ? expTime * 4.0 : expTime);
-            nextXpCycleEnd[server.name] = now + msToCycleEnd; // Store how many MS before when this server's next cycle is expected to end
             const allowLoop = advancedMode /*&& singleServer*/ && allTargetsPrepped; // Allow looping mode only once all targets are prepped
             //log(ns, `allowLoop: ${allowLoop} advancedMode: ${advancedMode} singleServer: ${singleServer} allTargetsPrepped: ${allTargetsPrepped}`);
             // Schedule the FarmXP threads first, ensuring that they are not split (if they our split, our hack threads above 'effectiveHackThreads' lose their free ride)
@@ -2001,26 +2018,37 @@ export async function main(ns) {
             if (success && allowLoop) loopsHackThreadsByServer[server.name] = threads;
 
             if (advancedMode) { // Need to keep server money above zero, and security at minimum to farm xp from hack();
-                const weakDesiredFireTime = (scheduleTime + expTime * 2 / 3); //  Time this to resolve at 2/3 * time-to-hack after each hack fires
-                let scheduleWeak = weakDesiredFireTime - server.timeToWeaken();
-                const growDesiredFireTime = (scheduleTime + expTime * 1 / 3); // Time this to resolve at 1/3 * time-to-hack after each hack fires
-                let scheduleGrow = growDesiredFireTime - server.timeToGrow(); // TODO: This first grow will run at increased security, so it will take longer to fire. How much longer?
-                // Scheduled times might be negative, because "grow" / "weaken" take longer to run than "hack"
-                // This is fine, it just means we'll have one hack misfire before recovery threads "catch up" to the loop
-                while (scheduleWeak < queueDelay) scheduleWeak += expTime;
-                while (scheduleGrow < queueDelay) scheduleGrow += expTime;
+                const ttw = server.timeToWeaken();
+                const ttg = server.timeToGrow();
+                const minStartTime = now + queueDelay;
+                // Desired resolution times after hack finishes at (scheduleTime + expTime)
+                const weakDesiredFireTime = scheduleTime + expTime * (loopingMode ? 5 / 3 : 4 / 3);
+                let scheduleWeak = weakDesiredFireTime - ttw;
+                const growDesiredFireTime = scheduleTime + expTime * (loopingMode ? 4 / 3 : 5 / 3);
+                let scheduleGrow = growDesiredFireTime - ttg;
+                // Start timestamps are epoch ms (not relative delays). In looping mode, advance by +expTime until >= minStartTime so
+                // recovery loops catch up on a future hack tick; in non-looping mode, clamp to minStartTime so a single cycle ends ~4x expTime.
+                if (loopingMode) {
+                    while (scheduleWeak < minStartTime) scheduleWeak += expTime;
+                    while (scheduleGrow < minStartTime) scheduleGrow += expTime;
+                } else {
+                    if (scheduleWeak < minStartTime) scheduleWeak = minStartTime;
+                    if (scheduleGrow < minStartTime) scheduleGrow = Math.max(minStartTime, scheduleWeak + ttw - ttg + Math.min(100, expTime / 4));
+                    msToCycleEnd = Math.max(msToCycleEnd, scheduleWeak + ttw - now, scheduleGrow + ttg - now);
+                }
                 // Hack runs 4 times per weaken, so in looping mode we need to schedule 4 weaken loops to keep up with one hack loop.
                 do {
                     const allWeakLoopsScheduled = loopingMode && (loopsByServer_Weaken[server.name] ?? 0) >= 4;
                     //log(ns, `allowLoop: ${allowLoop} allWeakLoopsScheduled: ${allWeakLoopsScheduled} for ${server.name} (loops: ${loopsByServer_Weaken[server.name]})`);
                     if (allWeakLoopsScheduled) break;
                     if (verbose) log(ns, `Scheduling ${weakenThreadsNeeded}x weak on ${allocatedServer?.name ?? "(any)"} targetting ${server.name}`);
+                    // Override silentMisfires in non-looping XP mode since weaken/grow are fired ASAP without full HWGW spacing
                     success &&= await arbitraryExecution(ns, getTool("weak"), weakenThreadsNeeded,
-                        [server.name, scheduleWeak, server.timeToWeaken(), "weakenForXp", ...getFlagsArgs("weak", server.name, allowLoop)],
+                        [server.name, scheduleWeak, ttw, "weakenForXp", ...getFlagsArgs("weak", server.name, allowLoop, allowLoop ? undefined : 1)],
                         singleServer ? allocatedServer?.name : null, !singleServer);
                     if (success && allowLoop && !allWeakLoopsScheduled)
                         loopsByServer_Weaken[server.name] = 1 + (loopsByServer_Weaken[server.name] ?? 0);
-                    if (verbose) log(ns, `Looping ${weakenThreadsNeeded} x Weak starting in ${Math.round(scheduleWeak - now)}ms, ` +
+                    if (verbose && loopingMode) log(ns, `Looping ${weakenThreadsNeeded} x Weak starting in ${Math.round(scheduleWeak - now)}ms, ` +
                         `Tick: ${Math.round(msToCycleEnd)}ms on ${allocatedServer?.name ?? '(any server)'} targeting "${server.name}"`);
                     // The next loop (if any) we schedule needs to be offset by an additional +expTime
                     scheduleWeak += expTime;
@@ -2032,25 +2060,25 @@ export async function main(ns) {
                     if (allGrowLoopsScheduled) break;
                     if (verbose) log(ns, `Scheduling ${growThreadsNeeded}x grow on ${allocatedServer?.name ?? "(any)"} targetting ${server.name}`);
                     success &&= await arbitraryExecution(ns, getTool("grow"), growThreadsNeeded,
-                        [server.name, scheduleGrow, server.timeToGrow(), "growForXp", ...getFlagsArgs("grow", server.name, allowLoop)],
+                        [server.name, scheduleGrow, ttg, "growForXp", ...getFlagsArgs("grow", server.name, allowLoop, allowLoop ? undefined : 1)],
                         singleServer ? allocatedServer?.name : null, !singleServer);
                     if (success && allowLoop && !allGrowLoopsScheduled)
                         loopsByServer_Grow[server.name] = 1 + (loopsByServer_Grow[server.name] ?? 0);
-                    if (verbose) log(ns, `Looping ${growThreadsNeeded} x Grow starting in ${Math.round(scheduleGrow - now)}ms, ` +
+                    if (verbose && loopingMode) log(ns, `Looping ${growThreadsNeeded} x Grow starting in ${Math.round(scheduleGrow - now)}ms, ` +
                         `Tick: ${Math.round(msToCycleEnd)}ms on ${allocatedServer?.name ?? '(any server)'} targeting "${server.name}"`);
                     // The next loop (if any) we schedule needs to be offset by an additional +expTime
                     scheduleGrow += expTime;
                 } while (loopingMode); // In looping mode, set up additional recovery loops
-                //log(ns, `XP Farm ${server.name} money available is ${formatMoney(server.getMoney())} and security is ` +
-                //    `${server.getSecurity().toPrecision(3)} of ${server.getMinSecurity().toPrecision(3)}`);
-                //log(ns, `Planned start: Hack: ${Math.round(scheduleTime - now)} Grow: ${Math.round(scheduleGrow - now)} ` +
-                //    `Weak: ${Math.round(scheduleWeak - now)} Tick: ${Math.round(msToCycleEnd)} Cycle: ${threads} / ${growThreadsNeeded} / ${weakenThreadsNeeded}`);
+                nextXpCycleEnd[server.name] = now + msToCycleEnd;
                 if (verbose) log(ns, `Exp Cycle: ${threads} x Hack in ${Math.round(scheduleTime - now + expTime)}ms, ` +
-                    `${growThreadsNeeded} x Grow in ${Math.round((scheduleGrow - now + server.timeToGrow()) % msToCycleEnd)}ms, ` + // TODO: This "in ...ms" time seems messed up. Need a comment at least
-                    `${weakenThreadsNeeded} x Weak in ${Math.round((scheduleWeak - now + server.timeToWeaken()) % msToCycleEnd)}ms, ` +
-                    `Tick: ${Math.round(msToCycleEnd)}ms on ${allocatedServer?.name ?? '(any server)'} targeting "${server.name}"`);
-            } else if (verbose)
-                log(ns, `In ${formatDuration(msToCycleEnd)}, ${threads} ${expTool.shortName} threads will fire against ${server.name} on ${allocatedServer?.name ?? '(any server)'} (for Hack Exp)`);
+                    `${growThreadsNeeded} x Grow in ${Math.round(scheduleGrow - expTime - now + ttg)}ms, ` +
+                    `${weakenThreadsNeeded} x Weak in ${Math.round(scheduleWeak - expTime - now + ttw)}ms, ` +
+                    `Cycle ETA: ${formatDuration(msToCycleEnd)} on ${allocatedServer?.name ?? '(any server)'} targeting "${server.name}"`);
+            } else {
+                nextXpCycleEnd[server.name] = now + msToCycleEnd;
+                if (verbose)
+                    log(ns, `In ${formatDuration(msToCycleEnd)}, ${threads} ${expTool.shortName} threads will fire against ${server.name} on ${allocatedServer?.name ?? '(any server)'} (for Hack Exp)`);
+            }
             if (!success) { // If some aspect scheduling fails, we should try adjusting our future scheduling tactics to attempt to use less RAM
                 if (singleServerLimit >= maxTargets && maxTargets > 1)
                     maxTargets--;
